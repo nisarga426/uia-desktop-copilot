@@ -52,3 +52,21 @@ Existing production assistants rely on cloud screen-sharing or NPU-locked local 
 ### Verification Results
 * `pytest -v`: **12 passed, 0 failed, 0 skipped** (`test_doc_extractor.py`: 4, `test_privacy_router.py`: 5, `test_uia_reader.py`: 3 against isolated Notepad and PyQt6 windows).
 * Verified `SuperSecret123!` in an isolated PyQt6 `EchoMode.Password` field is redacted to `[REDACTED_PASSWORD]` and Tier 1 window titles return `blocked=True` with empty `controls` and `text_blocks`.
+
+---
+
+## Milestone 2: Hybrid LLM Client, Safety Guardrails, Summarizer & Safe Action Engine
+
+**Date:** 2026-12-10
+
+### Implemented Components
+* `core/safety.py`: Strict Pydantic `ActionPlan` schema (`extra="forbid"`), `ALLOWED_ACTION_TYPES` (`invoke`, `set_value`, `toggle`), `HIGH_RISK_KEYWORDS` detector, `<untrusted_data>` prompt-injection wrapper, `redact_for_cloud()` residual PII/API-key scrubber, thread-safe `KillSwitch`, and `RotatingFileHandler` logger.
+* `core/llm_client.py`: `HybridLLMClient` wired strictly through `PrivacyTier`:
+  * Tier 1 (`TIER_1_BLOCKED`): raises `BlockedContextError`.
+  * Tier 2 (`TIER_2_PRIVATE`): routes to local Ollama (`127.0.0.1:11434`); if offline, raises `OllamaOfflineError` (Zero-Leak Fallback—never silently falls back to cloud).
+  * Tier 3 (`TIER_3_GENERAL`): applies `redact_for_cloud()` and calls Gemini or Groq over HTTPS (`verify=True`) using `keyring` / `.env` credentials.
+* `core/summarizer.py`: Built-in `eli5`, `research_7_step` (strictly ordered 1–7 sections), `action_items`, and `custom` presets with map-reduce chunking.
+* `core/action_engine.py`: Pre-execution schema validation, dedicated-thread UIA control re-verification, `KillSwitch` abort checks, password-field refusal, and mandatory human confirmation for high-risk actions.
+
+### Verification Results
+* `pytest -v`: **20 passed, 0 failed, 0 skipped** in `6.27s` (`test_safety_and_action_engine.py`: 3 including isolated PyQt6 `set_value`/`toggle`, high-risk refusal, and `KillSwitch`; `test_llm_and_summarizer.py`: 5 including Zero-Leak Fallback, PII redaction on explicit approval, localhost enforcement, and 7-step map-reduce chunking).

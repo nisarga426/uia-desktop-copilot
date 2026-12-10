@@ -1,0 +1,268 @@
+"""Hybrid LLM Client enforcing 3-Tier Privacy Routing & Zero-Leak Fallback."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from urllib.parse import urlparse
+
+import httpx
+import keyring
+from dotenv import load_dotenv
+
+from config.settings import DEFAULT_LLM_CONFIG, LLMConfig
+from core.privacy_router import PrivacyTier, RoutingDecision
+from core.safety import get_safe_logger, redact_for_cloud, wrap_untrusted_context
+
+_KEYRING_SERVICE = "windows-ai-copilot"
+_LOGGER = get_safe_logger("copilot.llm")
+
+
+class BlockedContextError(PermissionError):
+    """Raised when attempting to send Tier 1 Blocked context to any LLM."""
+
+
+class OllamaOfflineError(RuntimeError):
+    """Raised when Tier 2 Private data requires Ollama, but Ollama is offline."""
+
+
+class LLMClientError(RuntimeError):
+    """Raised on provider HTTP, timeout, or configuration errors."""
+
+
+@dataclass(frozen=True)
+class LLMResponse:
+    """Normalized response from either Local Ollama or Cloud LLM."""
+
+    content: str
+    backend: str  # "ollama" | "gemini" | "groq"
+    model: str
+    tier_used: PrivacyTier
+    redacted_for_cloud: bool = False
+
+
+def get_api_key(provider: str) -> str | None:
+    """Retrieve API key from Windows Credential Manager first, then .env for dev."""
+    load_dotenv(override=False)
+    key_name = f"{provider.lower()}_api_key"
+    try:
+        secret = keyring.get_password(_KEYRING_SERVICE, key_name)
+        if secret:
+            return secret.strip()
+    except Exception:
+        pass
+
+    env_var = f"{provider.upper()}_API_KEY"
+    val = os.getenv(env_var, "").strip()
+    if val and not val.startswith("your_"):
+        return val
+    return None
+
+
+def validate_local_ollama_url(base_url: str) -> str:
+    """Ensure Ollama base URL is strictly bound to localhost / 127.0.0.1."""
+    parsed = urlparse(base_url)
+    if parsed.scheme not in {"http", "https"} or parsed.hostname not in {"127.0.0.1", "localhost"}:
+        raise LLMClientError(
+            f"Ollama URL must be bound to localhost or 127.0.0.1, got: {base_url}"
+        )
+    return base_url.rstrip("/")
+
+
+def is_ollama_running(base_url: str = DEFAULT_LLM_CONFIG.ollama_base_url) -> bool:
+    """Check if local Ollama server is reachable on localhost."""
+    clean_url = validate_local_ollama_url(base_url)
+    try:
+        with httpx.Client(timeout=1.5) as client:
+            resp = client.get(f"{clean_url}/api/tags")
+            return resp.status_code == 200
+    except Exception:
+        return False
+
+
+class HybridLLMClient:
+    """Routes LLM requests strictly through PrivacyTier rules."""
+
+    def __init__(self, config: LLMConfig = DEFAULT_LLM_CONFIG) -> None:
+        self.config = config
+        load_dotenv(override=False)
+
+    def generate(
+        self,
+        routing: RoutingDecision,
+        system_prompt: str,
+        user_prompt: str,
+        untrusted_context: str = "",
+        explicit_redacted_cloud_approval: bool = False,
+        json_mode: bool = False,
+    ) -> LLMResponse:
+        """Execute an LLM request respecting Tier 1/2/3 privacy boundaries."""
+        if routing.tier == PrivacyTier.TIER_1_BLOCKED or not routing.allow_read:
+            _LOGGER.warning("Blocked LLM request for Tier 1 context.")
+            raise BlockedContextError("Tier 1 Blocked content cannot be sent to any LLM.")
+
+        if routing.tier == PrivacyTier.TIER_2_PRIVATE:
+            if is_ollama_running(self.config.ollama_base_url):
+                wrapped = wrap_untrusted_context(untrusted_context) if untrusted_context else ""
+                full_user = f"{user_prompt}\n\n{wrapped}".strip()
+                return self._call_ollama(system_prompt, full_user, json_mode=json_mode)
+
+            if not explicit_redacted_cloud_approval:
+                _LOGGER.info("Tier 2 request paused: Ollama offline and no cloud approval.")
+                raise OllamaOfflineError(
+                    "Private data detected, but local Ollama model is offline. "
+                    "Start Ollama, or explicitly approve sending redacted text to the cloud."
+                )
+
+            # User explicitly approved sending redacted text to cloud
+            safe_ctx = redact_for_cloud(untrusted_context) if untrusted_context else ""
+            safe_user = redact_for_cloud(user_prompt)
+            wrapped = wrap_untrusted_context(safe_ctx) if safe_ctx else ""
+            full_user = f"{safe_user}\n\n{wrapped}".strip()
+            return self._call_cloud(
+                system_prompt,
+                full_user,
+                tier=PrivacyTier.TIER_2_PRIVATE,
+                redacted=True,
+                json_mode=json_mode,
+            )
+
+        # Tier 3 General: redact residual sensitive patterns before cloud call
+        safe_ctx = redact_for_cloud(untrusted_context) if untrusted_context else ""
+        safe_user = redact_for_cloud(user_prompt)
+        wrapped = wrap_untrusted_context(safe_ctx) if safe_ctx else ""
+        full_user = f"{safe_user}\n\n{wrapped}".strip()
+        return self._call_cloud(
+            system_prompt,
+            full_user,
+            tier=PrivacyTier.TIER_3_GENERAL,
+            redacted=True,
+            json_mode=json_mode,
+        )
+
+    def _call_ollama(self, system_prompt: str, user_content: str, json_mode: bool) -> LLMResponse:
+        base = validate_local_ollama_url(self.config.ollama_base_url)
+        model = os.getenv("OLLAMA_MODEL", self.config.ollama_model)
+        payload: dict[str, object] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            "stream": False,
+        }
+        if json_mode:
+            payload["format"] = "json"
+
+        try:
+            with httpx.Client(timeout=self.config.request_timeout_seconds) as client:
+                resp = client.post(f"{base}/api/chat", json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+                text = data["message"]["content"]
+                return LLMResponse(
+                    content=text,
+                    backend="ollama",
+                    model=model,
+                    tier_used=PrivacyTier.TIER_2_PRIVATE,
+                    redacted_for_cloud=False,
+                )
+        except Exception as exc:
+            raise LLMClientError(f"Ollama request failed: {exc}") from exc
+
+    def _call_cloud(
+        self,
+        system_prompt: str,
+        user_content: str,
+        tier: PrivacyTier,
+        redacted: bool,
+        json_mode: bool,
+    ) -> LLMResponse:
+        provider = os.getenv("CLOUD_LLM_PROVIDER", self.config.cloud_provider).strip().lower()
+        if provider == "groq":
+            return self._call_groq(system_prompt, user_content, tier, redacted, json_mode)
+        return self._call_gemini(system_prompt, user_content, tier, redacted, json_mode)
+
+    def _call_gemini(
+        self,
+        system_prompt: str,
+        user_content: str,
+        tier: PrivacyTier,
+        redacted: bool,
+        json_mode: bool,
+    ) -> LLMResponse:
+        api_key = get_api_key("gemini")
+        if not api_key:
+            raise LLMClientError("Missing Gemini API key in keyring or environment.")
+
+        model = os.getenv("GEMINI_MODEL", self.config.gemini_model)
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        gen_cfg: dict[str, object] = {"temperature": 0.2}
+        if json_mode:
+            gen_cfg["responseMimeType"] = "application/json"
+
+        payload = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_content}]}],
+            "generationConfig": gen_cfg,
+        }
+        try:
+            with httpx.Client(verify=True, timeout=self.config.request_timeout_seconds) as client:
+                resp = client.post(url, headers={"x-goog-api-key": api_key}, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+                text = data["candidates"][0]["content"]["parts"][0]["text"]
+                return LLMResponse(
+                    content=text,
+                    backend="gemini",
+                    model=model,
+                    tier_used=tier,
+                    redacted_for_cloud=redacted,
+                )
+        except Exception as exc:
+            raise LLMClientError(f"Gemini request failed: {type(exc).__name__}") from exc
+
+    def _call_groq(
+        self,
+        system_prompt: str,
+        user_content: str,
+        tier: PrivacyTier,
+        redacted: bool,
+        json_mode: bool,
+    ) -> LLMResponse:
+        api_key = get_api_key("groq")
+        if not api_key:
+            raise LLMClientError("Missing Groq API key in keyring or environment.")
+
+        model = os.getenv("GROQ_MODEL", self.config.groq_model)
+        url = "https://api.groq.com/openai/v1/chat/completions"
+        payload: dict[str, object] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            "temperature": 0.2,
+        }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+
+        try:
+            with httpx.Client(verify=True, timeout=self.config.request_timeout_seconds) as client:
+                resp = client.post(
+                    url,
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json=payload,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                text = data["choices"][0]["message"]["content"]
+                return LLMResponse(
+                    content=text,
+                    backend="groq",
+                    model=model,
+                    tier_used=tier,
+                    redacted_for_cloud=redacted,
+                )
+        except Exception as exc:
+            raise LLMClientError(f"Groq request failed: {type(exc).__name__}") from exc
