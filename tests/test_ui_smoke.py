@@ -13,6 +13,7 @@ from core.safety import ActionPlan, ActionStep, ValidatedActionPlan
 from core.scheduler import ProactiveScheduler
 from core.uia_reader import UIAControlNode, WindowContext
 from db.storage import DatabaseStorage
+from ui.onboarding import OnboardingDialog
 from ui.overlay import CopilotOverlay, FloatingAskButton
 from ui.preflight_popup import PreflightPopup
 from ui.tray import CopilotTray, WaitingQueueDialog
@@ -113,3 +114,6 @@ def test_preflight_popup_and_tray_queue(qapp: QApplication, tmp_path: Path) -> N
 
     dlg = WaitingQueueDialog(storage=storage, scheduler=scheduler)
     assert dlg.list_widget.count() == 1
+
+    onboard = OnboardingDialog()
+    assert onboard.provider_combo.count() == 2

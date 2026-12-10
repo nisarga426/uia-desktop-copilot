@@ -14,6 +14,7 @@ from core.llm_client import HybridLLMClient
 from core.safety import GLOBAL_KILL_SWITCH, get_safe_logger
 from core.scheduler import ProactiveScheduler, TaskRunOutcome
 from db.storage import DatabaseStorage, ScheduledTaskRecord
+from ui.onboarding import OnboardingDialog, needs_onboarding
 from ui.overlay import CopilotOverlay, FloatingAskButton
 from ui.preflight_popup import PreflightPopup
 from ui.tray import CopilotTray
@@ -33,6 +34,9 @@ def main() -> int:
     """Launch the Zero-Screenshot Windows AI Copilot desktop application."""
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+
+    if "--skip-onboarding" not in sys.argv and needs_onboarding():
+        OnboardingDialog().exec()
 
     storage = DatabaseStorage()
     llm_client = HybridLLMClient()

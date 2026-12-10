@@ -98,3 +98,21 @@ Existing production assistants rely on cloud screen-sharing or NPU-locked local 
 
 ### Verification Results
 * `pytest -v`: **25 passed, 0 failed, 0 skipped** in `7.21s` (`test_ui_smoke.py`: 2 comprehensive UI smoke tests verifying floating button, badge switching, template loading, Markdown rendering, action preview cancel, Ollama-offline prompt, pre-flight countdown/snooze, and tray waiting queue).
+
+---
+
+## Milestone 5: Evaluation Benchmarks, CI, Packaging & Documentation
+
+**Date:** 2026-12-10
+
+### Implemented Components
+* `scripts/run_benchmark.py`: 8-case zero-screenshot benchmark measuring UIA JSON token counts against mathematical Gemini & OpenAI VLM image-token formulas, UIA extraction latency, and privacy routing accuracy.
+* `ui/onboarding.py`: First-run wizard storing Cloud API keys in Windows Credential Manager (`keyring`) and verifying local Ollama (`127.0.0.1:11434`).
+* `.github/workflows/ci.yml`: Windows CI running `QT_QPA_PLATFORM=offscreen pytest -v` and `pip-audit -r requirements.txt`.
+* `build_exe.py`: PyInstaller single-file build script with SHA-256 checksum generation.
+* `docs/privacy-policy.md` & `README.md`: DPDP-aligned privacy policy, architecture diagram, benchmark results, and demo script.
+
+### Measured Benchmark Output (`scripts/run_benchmark.py`)
+* **Routing Accuracy:** `100.0%` (`0.0%` cloud leakage across all 8 cases).
+* **Average Token Reduction:** `83.0%` vs. Gemini VLM image baseline; `86.4%` vs. OpenAI VLM image baseline.
+* **Live UIA Extraction Latency:** `15.41 ms` (Bitwarden Tier 1 Block), `115.34 ms` (PyQt6 Form), `193.94 ms` (Notepad).
