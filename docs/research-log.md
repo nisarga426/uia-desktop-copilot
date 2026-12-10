@@ -70,3 +70,16 @@ Existing production assistants rely on cloud screen-sharing or NPU-locked local 
 
 ### Verification Results
 * `pytest -v`: **20 passed, 0 failed, 0 skipped** in `6.27s` (`test_safety_and_action_engine.py`: 3 including isolated PyQt6 `set_value`/`toggle`, high-risk refusal, and `KillSwitch`; `test_llm_and_summarizer.py`: 5 including Zero-Leak Fallback, PII redaction on explicit approval, localhost enforcement, and 7-step map-reduce chunking).
+
+---
+
+## Milestone 3: SQLite Persistence, Corruption Recovery & Proactive Scheduler
+
+**Date:** 2026-12-10
+
+### Implemented Components
+* `db/storage.py`: Thread-safe SQLite storage for `scheduled_tasks`, `summary_templates`, and metadata-only `audit_logs`. Includes `PRAGMA integrity_check` with automatic quarantine & recreation on corruption, plus JSON `export_backup()` / `import_backup()`.
+* `core/scheduler.py`: `ProactiveScheduler` (`APScheduler` `BackgroundScheduler`) implementing `scheduled` → `pre_flight` → `running` / `waiting_approval` / `pending_unlock` → `completed` / `failed` / `cancelled` / `expired`, with `OpenInputDesktop` lock-screen detection, `GetLastInputInfo` idle-time guard, automatic high-risk downgrade in `auto_run`, and stale-task expiry.
+
+### Verification Results
+* `pytest -v`: **23 passed, 0 failed, 0 skipped** in `7.35s` (`test_storage_and_scheduler.py`: 3 tests covering CRUD, JSON backup/restore, corrupt DB recovery, `wait_for_approval` + expiry, `auto_run` high-risk downgrade, lock-screen `pending_unlock`, active-user idle guard, snooze, and cancel).
