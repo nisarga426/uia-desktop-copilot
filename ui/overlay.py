@@ -31,8 +31,10 @@ from PyQt6.QtWidgets import (
 )
 
 from core.action_engine import execute_action_plan, preview_action_plan
+from core.chatbot_bridge import discover_open_chatbots
 from core.doc_extractor import DocumentContent, extract_document_from_context
 from core.llm_client import BlockedContextError, HybridLLMClient, OllamaOfflineError
+from core.local_discovery import discover_local_runtimes
 from core.privacy_router import PrivacyTier, RoutingDecision, classify_context
 from core.safety import ValidatedActionPlan, redact_for_cloud, wrap_untrusted_context
 from core.summarizer import summarize_document
@@ -50,6 +52,7 @@ class _OverlayWorkerSignals(QObject):
     action_plan_ready = pyqtSignal(object)  # ValidatedActionPlan
     action_executed = pyqtSignal(str)
     task_failed = pyqtSignal(str)
+    backends_discovered = pyqtSignal(object, object)  # runtimes, chatbots
 
 
 class FloatingAskButton(QWidget):
@@ -232,11 +235,21 @@ class CopilotOverlay(QWidget):
         self.private_toggle = QCheckBox("🔒 Private Mode")
         self.private_toggle.stateChanged.connect(self._on_private_toggle_changed)
 
-        self.provider_combo = QComboBox()
-        self.provider_combo.addItem("Cloud: Gemini", "gemini")
-        self.provider_combo.addItem("Cloud: Groq", "groq")
-        self.provider_combo.setToolTip("Select Tier 3 Cloud LLM provider (Gemini auto-falls back to Groq on timeout)")
-        self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
+        self.auto_run_safe_checkbox = QCheckBox("Auto-run safe actions")
+        self.auto_run_safe_checkbox.setToolTip(
+            "Automatically execute low-risk validated actions without extra confirmation; "
+            "high-risk actions still require manual confirmation."
+        )
+
+        self.backend_combo = QComboBox()
+        self.provider_combo = self.backend_combo  # Backward-compatible alias
+        self.backend_combo.setToolTip("Select Local AI, Desktop Chatbot, or Cloud API backend")
+        self.backend_combo.currentIndexChanged.connect(self._on_backend_changed)
+
+        self.refresh_backends_btn = QPushButton("↻")
+        self.refresh_backends_btn.setToolTip("Refresh discovered Local AIs & Desktop Chatbots")
+        self.refresh_backends_btn.setFixedWidth(28)
+        self.refresh_backends_btn.clicked.connect(self.refresh_backends)
 
         self.preview_payload_btn = QPushButton("Preview Payload")
         self.preview_payload_btn.clicked.connect(self._show_payload_preview)
@@ -251,12 +264,15 @@ class CopilotOverlay(QWidget):
 
         header.addWidget(self.badge_label)
         header.addWidget(self.private_toggle)
-        header.addWidget(self.provider_combo)
+        header.addWidget(self.auto_run_safe_checkbox)
+        header.addWidget(self.backend_combo)
+        header.addWidget(self.refresh_backends_btn)
         header.addStretch()
         header.addWidget(self.preview_payload_btn)
         header.addWidget(self.refresh_ctx_btn)
         header.addWidget(self.minimize_btn)
         root.addLayout(header)
+        self.refresh_backends(scan_live=False)
 
         # Target window info bar
         self.target_label = QLabel("Target: (No window read yet)")
@@ -344,6 +360,7 @@ class CopilotOverlay(QWidget):
         self.signals.action_plan_ready.connect(self._on_action_plan_ready)
         self.signals.action_executed.connect(self._on_action_executed)
         self.signals.task_failed.connect(self._on_task_failed)
+        self.signals.backends_discovered.connect(self._populate_backends)
 
     def reload_templates(self) -> None:
         """Load saved SQLite summary templates into the preset selector."""
@@ -393,10 +410,68 @@ class CopilotOverlay(QWidget):
             )
             self._update_badge(tier)
 
+    def refresh_backends_async(self) -> None:
+        """Scan local AI runtimes and open desktop chatbots off the GUI thread."""
+
+        def worker() -> None:
+            runtimes = discover_local_runtimes()
+            chatbots = discover_open_chatbots()
+            self.signals.backends_discovered.emit(runtimes, chatbots)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def refresh_backends(self, scan_live: bool = True) -> None:
+        """Populate backend selector with Local AIs, open Desktop Chatbots, and Cloud APIs."""
+        runtimes = discover_local_runtimes() if scan_live else []
+        chatbots = discover_open_chatbots() if scan_live else []
+        self._populate_backends(runtimes, chatbots)
+
+    def _populate_backends(self, runtimes: list, chatbots: list) -> None:
+        previous = self.backend_combo.currentData()
+        self.backend_combo.blockSignals(True)
+        self.backend_combo.clear()
+        self.backend_combo.addItem("Auto (Zero-Key / Cloud)", "auto")
+
+        for rt in runtimes:
+            if rt.models:
+                for model in rt.models[:5]:
+                    self.backend_combo.addItem(
+                        f"🔒 Local: {rt.display_name} ({model})",
+                        f"local:{rt.name}:{model}",
+                    )
+            else:
+                self.backend_combo.addItem(
+                    f"🔒 Local: {rt.display_name}",
+                    f"local:{rt.name}:",
+                )
+        for bot in chatbots:
+            self.backend_combo.addItem(
+                f"💬 Chatbot: {bot.display_name}",
+                f"chatbot:{bot.key}",
+            )
+
+        self.backend_combo.addItem("☁️ Cloud: Gemini", "gemini")
+        self.backend_combo.addItem("☁️ Cloud: Groq", "groq")
+
+        if previous is not None:
+            idx = self.backend_combo.findData(previous)
+            if idx >= 0:
+                self.backend_combo.setCurrentIndex(idx)
+        self.backend_combo.blockSignals(False)
+        self._on_backend_changed()
+
+    def _on_backend_changed(self) -> None:
+        selection = self.backend_combo.currentData()
+        if not isinstance(selection, str):
+            return
+        self.llm_client.backend_selection = selection
+        if selection in {"gemini", "groq"}:
+            self.llm_client.cloud_provider_override = selection
+        else:
+            self.llm_client.cloud_provider_override = None
+
     def _on_provider_changed(self) -> None:
-        provider = self.provider_combo.currentData()
-        if isinstance(provider, str):
-            self.llm_client.cloud_provider_override = provider
+        self._on_backend_changed()
 
     def capture_active_window_async(self, target_hwnd: int | None = None) -> None:
         """Read the active non-self window in a background thread."""
@@ -517,6 +592,7 @@ class CopilotOverlay(QWidget):
 
         ctx = self.current_context
         routing = self._get_effective_routing()
+        auto_run_safe = self.auto_run_safe_checkbox.isChecked()
         is_action_req = any(
             kw in question.lower()
             for kw in ("click", "fill", "type", "toggle", "check", "press", "set ", "fix ")
@@ -542,7 +618,26 @@ class CopilotOverlay(QWidget):
                         json_mode=True,
                     )
                     validated = preview_action_plan(resp.content, ctx)
-                    self.signals.action_plan_ready.emit(validated)
+                    if auto_run_safe and not validated.is_high_risk:
+                        exec_res = execute_action_plan(
+                            validated, ctx, confirmed=False, allow_auto_safe=True
+                        )
+                        if exec_res.executed:
+                            msg = (
+                                f"Auto-executed {exec_res.steps_completed} safe step(s): "
+                                f"{', '.join(exec_res.step_logs)}"
+                            )
+                            self.signals.summary_ready.emit(
+                                f"### ✅ Safe Action Auto-Executed\n\n{msg}",
+                                f"{resp.backend}:{resp.model}",
+                            )
+                            self.signals.action_executed.emit(msg)
+                        else:
+                            self.signals.task_failed.emit(
+                                exec_res.error or "Auto-execution failed."
+                            )
+                    else:
+                        self.signals.action_plan_ready.emit(validated)
                 else:
                     doc_text = self.current_document.text if self.current_document else ""
                     resp = self.llm_client.generate(

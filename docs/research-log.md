@@ -116,3 +116,18 @@ Existing production assistants rely on cloud screen-sharing or NPU-locked local 
 * **Routing Accuracy:** `100.0%` (`0.0%` cloud leakage across all 8 cases).
 * **Average Token Reduction:** `83.0%` vs. Gemini VLM image baseline; `86.4%` vs. OpenAI VLM image baseline.
 * **Live UIA Extraction Latency:** `15.41 ms` (Bitwarden Tier 1 Block), `115.34 ms` (PyQt6 Form), `193.94 ms` (Notepad).
+
+---
+
+## Milestone 6: Zero-Key Local Auto-Discovery, Desktop Chatbot UIA Bridge & Auto-Run Mode
+
+**Date:** 2026-12-10
+
+### Implemented Components
+* `core/local_discovery.py`: Strictly loopback (`127.0.0.1`) auto-discovery for Ollama (`11434`), LM Studio (`1234`), Jan (`1337`), and GPT4All (`4891`).
+* `core/chatbot_bridge.py`: Automated UIA bridge for open desktop chatbots (ChatGPT Desktop, Claude Desktop, Microsoft Copilot) with Tier 1/2 privacy refusal (`ChatbotPrivacyError`), Tier 3 PII redaction + `<untrusted_data>` wrapping, automatic prompt injection & Send triggering, streaming stability detection (`1.5s` unchanged), `KillSwitch.is_aborted()` polling, and original HWND focus restoration.
+* `core/llm_client.py`: Added OpenAI-compatible local `/v1/chat/completions` support, Zero-Key auto-routing for Tier 2 & Tier 3, explicit `httpx.Timeout(10, 60, 10, 10)` with timeout retry, `gemini-2.5-flash` (`thinkingBudget: 0`), and automatic Groq fallback.
+* `ui/overlay.py` & `ui/onboarding.py`: Zero-Key onboarding option, live Backend/Model selector (`Auto`, Local AIs, Desktop Chatbots, Cloud APIs), and `Auto-run safe actions` toggle (strictly gated by `not validated.is_high_risk`).
+
+### Verification Results
+* `pytest -v`: **31 passed, 0 failed, 0 skipped** in `12.08s` (`tests/test_zero_key_bridge.py` verified loopback discovery, local OpenAI routing, Tier 1/2 chatbot refusal, automated UIA chatbot round-trip with streaming stability wait, `KillSwitch` mid-poll abort, and `Auto-run safe actions` vs. high-risk confirmation pause).

@@ -11,6 +11,13 @@ import keyring
 from dotenv import load_dotenv
 
 from config.settings import DEFAULT_LLM_CONFIG, LLMConfig
+from core.chatbot_bridge import ChatbotPrivacyError, discover_open_chatbots, query_chatbot
+from core.local_discovery import (
+    DEFAULT_LOCAL_RUNTIMES,
+    LocalRuntime,
+    discover_local_runtimes,
+    validate_loopback_url,
+)
 from core.privacy_router import PrivacyTier, RoutingDecision
 from core.safety import get_safe_logger, redact_for_cloud, wrap_untrusted_context
 
@@ -90,6 +97,7 @@ class HybridLLMClient:
     def __init__(self, config: LLMConfig = DEFAULT_LLM_CONFIG) -> None:
         self.config = config
         self.cloud_provider_override: str | None = None
+        self.backend_selection: str = "auto"
         load_dotenv(override=False)
 
     def _build_timeout(self) -> httpx.Timeout:
@@ -126,6 +134,37 @@ class HybridLLMClient:
                 raise LLMTimeoutError(f"Request timed out ({type(exc).__name__})") from exc
         raise LLMTimeoutError(f"Request timed out ({type(last_exc).__name__})")
 
+    def _resolve_selected_local(self) -> tuple[LocalRuntime, str] | None:
+        """Resolve an explicitly selected `local:<runtime>:<model>` backend."""
+        sel = (self.backend_selection or "auto").strip()
+        if not sel.startswith("local:"):
+            return None
+        parts = sel.split(":", 2)
+        rt_name = parts[1] if len(parts) > 1 else ""
+        model_override = parts[2] if len(parts) > 2 else ""
+        for rt in discover_local_runtimes():
+            if rt.name == rt_name:
+                model = model_override or (rt.models[0] if rt.models else self.config.ollama_model)
+                return rt, model
+        return None
+
+    def _find_any_online_local(self) -> tuple[LocalRuntime, str] | None:
+        """Return Ollama if running, or any other online loopback runtime."""
+        if is_ollama_running(self.config.ollama_base_url):
+            rt = LocalRuntime(
+                name="ollama",
+                display_name="Ollama",
+                base_url=validate_local_ollama_url(self.config.ollama_base_url),
+                api_style="ollama",
+                models=[os.getenv("OLLAMA_MODEL", self.config.ollama_model)],
+            )
+            return rt, os.getenv("OLLAMA_MODEL", self.config.ollama_model)
+
+        for rt in discover_local_runtimes():
+            model = rt.models[0] if rt.models else self.config.ollama_model
+            return rt, model
+        return None
+
     def generate(
         self,
         routing: RoutingDecision,
@@ -140,14 +179,30 @@ class HybridLLMClient:
             _LOGGER.warning("Blocked LLM request for Tier 1 context.")
             raise BlockedContextError("Tier 1 Blocked content cannot be sent to any LLM.")
 
+        sel = (self.backend_selection or "auto").strip()
+
         if routing.tier == PrivacyTier.TIER_2_PRIVATE:
-            if is_ollama_running(self.config.ollama_base_url):
+            if sel.startswith("chatbot:"):
+                raise ChatbotPrivacyError(
+                    "Desktop cloud chatbots cannot be used for Tier 2 Private data."
+                )
+
+            explicit_local = self._resolve_selected_local()
+            if explicit_local is not None:
+                rt, model = explicit_local
                 wrapped = wrap_untrusted_context(untrusted_context) if untrusted_context else ""
                 full_user = f"{user_prompt}\n\n{wrapped}".strip()
-                return self._call_ollama(system_prompt, full_user, json_mode=json_mode)
+                return self._call_local_runtime(rt, model, system_prompt, full_user, json_mode)
+
+            any_local = self._find_any_online_local()
+            if any_local is not None:
+                rt, model = any_local
+                wrapped = wrap_untrusted_context(untrusted_context) if untrusted_context else ""
+                full_user = f"{user_prompt}\n\n{wrapped}".strip()
+                return self._call_local_runtime(rt, model, system_prompt, full_user, json_mode)
 
             if not explicit_redacted_cloud_approval:
-                _LOGGER.info("Tier 2 request paused: Ollama offline and no cloud approval.")
+                _LOGGER.info("Tier 2 request paused: local AI offline and no cloud approval.")
                 raise OllamaOfflineError(
                     "Private data detected, but local Ollama model is offline. "
                     "Start Ollama, or explicitly approve sending redacted text to the cloud."
@@ -166,22 +221,139 @@ class HybridLLMClient:
                 json_mode=json_mode,
             )
 
-        # Tier 3 General: redact residual sensitive patterns before cloud call
-        safe_ctx = redact_for_cloud(untrusted_context) if untrusted_context else ""
-        safe_user = redact_for_cloud(user_prompt)
-        wrapped = wrap_untrusted_context(safe_ctx) if safe_ctx else ""
-        full_user = f"{safe_user}\n\n{wrapped}".strip()
-        return self._call_cloud(
-            system_prompt,
-            full_user,
-            tier=PrivacyTier.TIER_3_GENERAL,
-            redacted=True,
-            json_mode=json_mode,
+        # Tier 3 General: support explicit local, desktop chatbot, cloud API, or zero-key auto
+        if sel.startswith("local:"):
+            explicit_local = self._resolve_selected_local()
+            if explicit_local is None:
+                raise LLMClientError(f"Selected local runtime is offline: {sel}")
+            rt, model = explicit_local
+            wrapped = wrap_untrusted_context(untrusted_context) if untrusted_context else ""
+            full_user = f"{user_prompt}\n\n{wrapped}".strip()
+            return self._call_local_runtime(rt, model, system_prompt, full_user, json_mode)
+
+        if sel.startswith("chatbot:"):
+            app_key = sel.split(":", 1)[1]
+            return self._call_desktop_chatbot(
+                app_key, routing, system_prompt, user_prompt, untrusted_context
+            )
+
+        # Auto or explicit Cloud API ("gemini" / "groq")
+        has_cloud_key = bool(get_api_key("gemini") or get_api_key("groq"))
+        if sel in {"gemini", "groq"} or self.cloud_provider_override or has_cloud_key:
+            safe_ctx = redact_for_cloud(untrusted_context) if untrusted_context else ""
+            safe_user = redact_for_cloud(user_prompt)
+            wrapped = wrap_untrusted_context(safe_ctx) if safe_ctx else ""
+            full_user = f"{safe_user}\n\n{wrapped}".strip()
+            return self._call_cloud(
+                system_prompt,
+                full_user,
+                tier=PrivacyTier.TIER_3_GENERAL,
+                redacted=True,
+                json_mode=json_mode,
+            )
+
+        # Zero-Key Auto Fallback for Tier 3: use discovered local AI, else open desktop chatbot
+        any_local = self._find_any_online_local()
+        if any_local is not None:
+            rt, model = any_local
+            wrapped = wrap_untrusted_context(untrusted_context) if untrusted_context else ""
+            full_user = f"{user_prompt}\n\n{wrapped}".strip()
+            return self._call_local_runtime(rt, model, system_prompt, full_user, json_mode)
+
+        chatbots = discover_open_chatbots()
+        if chatbots:
+            return self._call_desktop_chatbot(
+                chatbots[0].key, routing, system_prompt, user_prompt, untrusted_context
+            )
+
+        raise LLMClientError(
+            "No Cloud API key, local AI runtime (Ollama/LM Studio/Jan/GPT4All), "
+            "or open desktop chatbot found."
         )
 
-    def _call_ollama(self, system_prompt: str, user_content: str, json_mode: bool) -> LLMResponse:
+    def _call_local_runtime(
+        self,
+        runtime: LocalRuntime,
+        model: str,
+        system_prompt: str,
+        user_content: str,
+        json_mode: bool,
+    ) -> LLMResponse:
+        if runtime.api_style == "ollama":
+            return self._call_ollama(
+                system_prompt, user_content, json_mode=json_mode, model_override=model
+            )
+        return self._call_local_openai(runtime, model, system_prompt, user_content, json_mode)
+
+    def _call_local_openai(
+        self,
+        runtime: LocalRuntime,
+        model: str,
+        system_prompt: str,
+        user_content: str,
+        json_mode: bool,
+    ) -> LLMResponse:
+        base = validate_loopback_url(runtime.base_url)
+        payload: dict[str, object] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            "temperature": 0.2,
+        }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+        try:
+            resp = self._post_with_timeout_retry(
+                f"{base}/v1/chat/completions",
+                json_payload=payload,
+                verify=True,
+            )
+            data = resp.json()
+            text = data["choices"][0]["message"]["content"]
+            return LLMResponse(
+                content=text,
+                backend=runtime.name,
+                model=model,
+                tier_used=PrivacyTier.TIER_2_PRIVATE,
+                redacted_for_cloud=False,
+            )
+        except Exception as exc:
+            raise LLMClientError(f"{runtime.display_name} request failed: {exc}") from exc
+
+    def _call_desktop_chatbot(
+        self,
+        app_key: str,
+        routing: RoutingDecision,
+        system_prompt: str,
+        user_prompt: str,
+        untrusted_context: str,
+    ) -> LLMResponse:
+        combined_prompt = f"{system_prompt}\n\nRequest: {user_prompt}".strip()
+        answer = query_chatbot(
+            app_name=app_key,
+            prompt=combined_prompt,
+            routing=routing,
+            untrusted_context=untrusted_context,
+        )
+        return LLMResponse(
+            content=answer,
+            backend=f"chatbot:{app_key}",
+            model=app_key,
+            tier_used=routing.tier,
+            redacted_for_cloud=True,
+        )
+
+    def _call_ollama(
+        self,
+        system_prompt: str,
+        user_content: str,
+        json_mode: bool,
+        model_override: str | None = None,
+    ) -> LLMResponse:
         base = validate_local_ollama_url(self.config.ollama_base_url)
-        model = os.getenv("OLLAMA_MODEL", self.config.ollama_model)
+        model = model_override or os.getenv("OLLAMA_MODEL", self.config.ollama_model)
         payload: dict[str, object] = {
             "model": model,
             "messages": [

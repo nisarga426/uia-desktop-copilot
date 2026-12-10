@@ -96,6 +96,10 @@ class KillSwitch:
         """Return True if the kill switch has been activated."""
         return self._triggered.is_set()
 
+    def is_aborted(self) -> bool:
+        """Alias for is_triggered() used by polling loops."""
+        return self._triggered.is_set()
+
 
 GLOBAL_KILL_SWITCH = KillSwitch()
 

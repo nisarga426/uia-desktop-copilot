@@ -119,6 +119,7 @@ def main() -> int:
     scheduler.start()
     tray.show()
     floating_btn.show()
+    overlay.refresh_backends_async()
 
     try:
         return app.exec()

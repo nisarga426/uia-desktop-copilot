@@ -1,4 +1,4 @@
-"""First-run onboarding wizard for API key setup (keyring) and Ollama check."""
+"""First-run onboarding wizard supporting Zero-Key Local/Chatbot mode & optional keyring setup."""
 
 from __future__ import annotations
 
@@ -18,76 +18,95 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from core.llm_client import get_api_key, is_ollama_running
+from core.chatbot_bridge import discover_open_chatbots
+from core.llm_client import get_api_key
+from core.local_discovery import discover_local_runtimes
 
 _KEYRING_SERVICE = "windows-ai-copilot"
 
 
 def needs_onboarding() -> bool:
-    """Return True if neither Gemini nor Groq API key is configured yet."""
-    return get_api_key("gemini") is None and get_api_key("groq") is None
+    """Return True only if neither a Cloud API key nor any local AI runtime is available."""
+    if get_api_key("gemini") is not None or get_api_key("groq") is not None:
+        return False
+    if discover_local_runtimes():
+        return False
+    return True
 
 
 class OnboardingDialog(QDialog):
-    """Guides first-time users through the 3-tier privacy model and keyring setup."""
+    """Guides first-time users through Zero-Key Local/Chatbot mode or optional keyring setup."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Welcome — Zero-Screenshot Windows AI Copilot")
-        self.resize(480, 320)
+        self.resize(520, 360)
 
         layout = QVBoxLayout(self)
         intro = QLabel(
             "<b>How Your Privacy Is Protected (Zero-Screenshot Policy)</b><br>"
             "• <b>Tier 1 (Blocked):</b> Password managers, banking tabs & password fields are never read.<br>"
-            "• <b>Tier 2 (Private):</b> Messaging, email & PII stay strictly on-device via Ollama.<br>"
-            "• <b>Tier 3 (General):</b> Public tasks use your configured Cloud LLM with PII redaction."
+            "• <b>Tier 2 (Private):</b> Messaging, email & PII stay strictly on-device via local AI.<br>"
+            "• <b>Tier 3 (General):</b> Uses Local AI, open Desktop Chatbots, or optional Cloud APIs.<br><br>"
+            "<i>No API key is required if you run Ollama, LM Studio, Jan, GPT4All, or a Desktop Chatbot.</i>"
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
+
+        self.discovery_label = QLabel("Local AI & Desktop Chatbots: Click Scan to detect")
+        self.discovery_label.setWordWrap(True)
+        scan_btn = QPushButton("Scan Local AI & Chatbots")
+        scan_btn.clicked.connect(self._scan_zero_key_backends)
+
+        scan_row = QHBoxLayout()
+        scan_row.addWidget(self.discovery_label, stretch=1)
+        scan_row.addWidget(scan_btn)
+        layout.addLayout(scan_row)
 
         form = QFormLayout()
         self.provider_combo = QComboBox()
         self.provider_combo.addItems(["gemini", "groq"])
         self.api_key_edit = QLineEdit()
         self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.api_key_edit.setPlaceholderText("Stored securely in Windows Credential Manager")
+        self.api_key_edit.setPlaceholderText("Optional: stored in Windows Credential Manager")
 
-        form.addRow("Cloud Provider (Tier 3):", self.provider_combo)
-        form.addRow("Cloud API Key:", self.api_key_edit)
+        form.addRow("Optional Cloud Provider:", self.provider_combo)
+        form.addRow("Optional Cloud API Key:", self.api_key_edit)
         layout.addLayout(form)
 
-        self.ollama_status_label = QLabel("Local Ollama (127.0.0.1:11434): Not checked")
-        check_ollama_btn = QPushButton("Check Local Ollama")
-        check_ollama_btn.clicked.connect(self._check_ollama)
-
-        ollama_row = QHBoxLayout()
-        ollama_row.addWidget(self.ollama_status_label, stretch=1)
-        ollama_row.addWidget(check_ollama_btn)
-        layout.addLayout(ollama_row)
-
         btn_row = QHBoxLayout()
-        save_btn = QPushButton("Save & Continue")
-        skip_btn = QPushButton("Skip for Now (Local Only)")
+        zero_key_btn = QPushButton("Continue with Zero-Key Mode")
+        save_btn = QPushButton("Save Key & Continue")
+        zero_key_btn.clicked.connect(self.accept)
         save_btn.clicked.connect(self._save_and_accept)
-        skip_btn.clicked.connect(self.accept)
         btn_row.addStretch()
-        btn_row.addWidget(skip_btn)
+        btn_row.addWidget(zero_key_btn)
         btn_row.addWidget(save_btn)
         layout.addLayout(btn_row)
 
-    def _check_ollama(self) -> None:
-        running = is_ollama_running()
-        if running:
-            self.ollama_status_label.setText("Local Ollama (127.0.0.1:11434): ✅ Running")
+    def _scan_zero_key_backends(self) -> None:
+        runtimes = discover_local_runtimes()
+        chatbots = discover_open_chatbots()
+        parts: list[str] = []
+        if runtimes:
+            parts.append("Local: " + ", ".join(f"{r.display_name} ({len(r.models)} models)" for r in runtimes))
+        if chatbots:
+            parts.append("Chatbots: " + ", ".join(c.display_name for c in chatbots))
+        if parts:
+            self.discovery_label.setText("✅ Detected — " + " | ".join(parts))
         else:
-            self.ollama_status_label.setText("Local Ollama (127.0.0.1:11434): ⚠️ Offline")
+            self.discovery_label.setText("⚠️ No local runtime or chatbot detected yet (you can start one anytime).")
 
     def _save_and_accept(self) -> None:
         provider = self.provider_combo.currentText()
         key = self.api_key_edit.text().strip()
         if not key:
-            QMessageBox.warning(self, "API Key", "Enter an API key or click Skip for Now.")
+            QMessageBox.information(
+                self,
+                "Zero-Key Mode",
+                "No API key entered — continuing in Zero-Key Local/Chatbot mode.",
+            )
+            self.accept()
             return
         keyring.set_password(_KEYRING_SERVICE, f"{provider}_api_key", key)
         os.environ["CLOUD_LLM_PROVIDER"] = provider
