@@ -181,7 +181,11 @@ def _find_target_window(
         pid = getattr(child, "ProcessId", 0)
         if exclude_pids and pid in exclude_pids:
             continue
-        if _safe_str(getattr(child, "Name", "")):
+        cls_name = _safe_str(getattr(child, "ClassName", ""))
+        name = _safe_str(getattr(child, "Name", ""))
+        if cls_name in {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"}:
+            continue
+        if name and name.lower() != "taskbar":
             return child
     return None
 

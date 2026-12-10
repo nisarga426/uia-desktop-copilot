@@ -58,11 +58,11 @@ def main() -> int:
     )
     tray = CopilotTray(storage=storage, scheduler=scheduler, parent=overlay)
 
-    def _summon() -> None:
+    def _summon(target_hwnd: int | None = None) -> None:
         overlay.show()
         overlay.raise_()
         overlay.activateWindow()
-        overlay.capture_active_window_async()
+        overlay.capture_active_window_async(target_hwnd=target_hwnd)
 
     def _toggle_private() -> None:
         overlay.private_toggle.setChecked(not overlay.private_toggle.isChecked())
@@ -80,8 +80,10 @@ def main() -> int:
         active_popups.append(popup)
         popup.show()
 
-    floating_btn.ask_clicked.connect(_summon)
-    tray.open_overlay_requested.connect(_summon)
+    floating_btn.ask_clicked.connect(
+        lambda: _summon(floating_btn.last_foreground_hwnd)
+    )
+    tray.open_overlay_requested.connect(lambda: _summon(None))
     tray.toggle_private_requested.connect(_toggle_private)
     tray.quit_requested.connect(app.quit)
 

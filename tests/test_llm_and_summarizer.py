@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import httpx
 import pytest
 
 import core.llm_client as llm_mod
@@ -11,6 +12,7 @@ from core.llm_client import (
     HybridLLMClient,
     LLMClientError,
     LLMResponse,
+    LLMTimeoutError,
     OllamaOfflineError,
     validate_local_ollama_url,
 )
@@ -107,3 +109,69 @@ def test_summarizer_7_step_and_chunking(monkeypatch: pytest.MonkeyPatch) -> None
     assert res.chunks_processed == 2
     assert len(calls) == 3  # 2 chunk map calls + 1 reduce synthesis call
     assert "1. Title & Core Problem" in res.markdown
+
+
+def test_gemini_thinking_budget_zero_and_timeout_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(llm_mod, "get_api_key", lambda p: "fake-key" if p == "gemini" else None)
+    captured_payloads: list[dict[str, object]] = []
+    attempts = 0
+
+    class FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, object]:
+            return {"candidates": [{"content": {"parts": [{"text": "Fast reply"}]}}]}
+
+    class FakeHttpxClient:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+        def post(self, _url: str, headers=None, json=None):
+            nonlocal attempts
+            attempts += 1
+            captured_payloads.append(json)
+            if attempts == 1:
+                raise httpx.ReadTimeout("simulated read timeout")
+            return FakeResp()
+
+    monkeypatch.setattr(httpx, "Client", FakeHttpxClient)
+
+    client = HybridLLMClient()
+    routing = RoutingDecision(tier=PrivacyTier.TIER_3_GENERAL, allow_read=True, allow_cloud=True)
+    resp = client.generate(routing, "sys", "Summarize this")
+    assert attempts == 2
+    assert resp.content == "Fast reply"
+    gen_cfg = captured_payloads[0]["generationConfig"]
+    assert gen_cfg["thinkingConfig"] == {"thinkingBudget": 0}  # type: ignore[index]
+
+
+def test_cloud_auto_fallback_to_groq_on_gemini_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(llm_mod, "get_api_key", lambda p: "fake-key" if p in {"gemini", "groq"} else None)
+    client = HybridLLMClient()
+
+    def timeout_gemini(*_args, **_kwargs) -> LLMResponse:
+        raise LLMTimeoutError("Request timed out (ReadTimeout)")
+
+    def ok_groq(_sys: str, _user: str, tier: PrivacyTier, redacted: bool, _json: bool) -> LLMResponse:
+        return LLMResponse(
+            content="Groq fallback reply",
+            backend="groq",
+            model="llama-3.3-70b-versatile",
+            tier_used=tier,
+            redacted_for_cloud=redacted,
+        )
+
+    monkeypatch.setattr(client, "_call_gemini", timeout_gemini)
+    monkeypatch.setattr(client, "_call_groq", ok_groq)
+
+    routing = RoutingDecision(tier=PrivacyTier.TIER_3_GENERAL, allow_read=True, allow_cloud=True)
+    resp = client.generate(routing, "sys", "Hello")
+    assert resp.backend == "groq"
+    assert resp.content == "Groq fallback reply"

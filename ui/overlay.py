@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.wintypes
 import json
 import os
 import threading
@@ -61,17 +63,21 @@ class FloatingAskButton(QWidget):
         self._drag_pos: QPoint | None = None
         self._press_global_pos: QPoint | None = None
         self._did_drag: bool = False
+        self.last_foreground_hwnd: int | None = None
         self.setWindowFlags(
             Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
 
         self.button = QPushButton("Ask Copilot")
+        self.button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.button.setStyleSheet(
             "QPushButton { background-color: #1f6feb; color: white; border-radius: 16px; "
             "padding: 8px 14px; font-weight: bold; font-size: 12px; }"
@@ -82,6 +88,29 @@ class FloatingAskButton(QWidget):
         layout.addWidget(self.button)
         self.adjustSize()
         self._dock_bottom_right()
+
+    def _capture_foreground_hwnd(self) -> None:
+        """Cache the active non-self, non-taskbar foreground HWND before focus changes."""
+        try:
+            user32 = ctypes.windll.user32
+            fg = int(user32.GetForegroundWindow() or 0)
+            if not fg or fg == int(self.winId()):
+                return
+            proc_id = ctypes.wintypes.DWORD()
+            user32.GetWindowThreadProcessId(fg, ctypes.byref(proc_id))
+            if proc_id.value == os.getpid():
+                return
+            cls_buf = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(fg, cls_buf, 128)
+            if cls_buf.value in {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"}:
+                return
+            self.last_foreground_hwnd = fg
+        except Exception:
+            pass
+
+    def enterEvent(self, event) -> None:  # type: ignore[override]
+        self._capture_foreground_hwnd()
+        super().enterEvent(event)
 
     def _dock_bottom_right(self, margin: int = 24) -> None:
         """Position the floating button in the bottom-right corner of the primary screen."""
@@ -110,6 +139,7 @@ class FloatingAskButton(QWidget):
         if obj is self.button:
             etype = event.type()
             if etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:  # type: ignore[attr-defined]
+                self._capture_foreground_hwnd()
                 self._press_global_pos = event.globalPosition().toPoint()  # type: ignore[attr-defined]
                 self._drag_pos = self._press_global_pos - self.frameGeometry().topLeft()
                 self._did_drag = False
@@ -202,11 +232,17 @@ class CopilotOverlay(QWidget):
         self.private_toggle = QCheckBox("🔒 Private Mode")
         self.private_toggle.stateChanged.connect(self._on_private_toggle_changed)
 
+        self.provider_combo = QComboBox()
+        self.provider_combo.addItem("Cloud: Gemini", "gemini")
+        self.provider_combo.addItem("Cloud: Groq", "groq")
+        self.provider_combo.setToolTip("Select Tier 3 Cloud LLM provider (Gemini auto-falls back to Groq on timeout)")
+        self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
+
         self.preview_payload_btn = QPushButton("Preview Payload")
         self.preview_payload_btn.clicked.connect(self._show_payload_preview)
 
         self.refresh_ctx_btn = QPushButton("Read Active Window")
-        self.refresh_ctx_btn.clicked.connect(self.capture_active_window_async)
+        self.refresh_ctx_btn.clicked.connect(lambda: self.capture_active_window_async())
 
         self.minimize_btn = QPushButton("—")
         self.minimize_btn.setToolTip("Minimize to floating button & tray")
@@ -215,6 +251,7 @@ class CopilotOverlay(QWidget):
 
         header.addWidget(self.badge_label)
         header.addWidget(self.private_toggle)
+        header.addWidget(self.provider_combo)
         header.addStretch()
         header.addWidget(self.preview_payload_btn)
         header.addWidget(self.refresh_ctx_btn)
@@ -251,6 +288,7 @@ class CopilotOverlay(QWidget):
         self.prompt_input.setPlaceholderText(
             "Ask a question, enter a custom summary format, or describe a UI action..."
         )
+        self.prompt_input.returnPressed.connect(lambda: self.run_ask_or_action_async(False))
         self.ask_btn = QPushButton("Ask / Plan Action")
         self.ask_btn.clicked.connect(lambda: self.run_ask_or_action_async(False))
         prompt_row.addWidget(self.prompt_input, stretch=1)
@@ -355,7 +393,12 @@ class CopilotOverlay(QWidget):
             )
             self._update_badge(tier)
 
-    def capture_active_window_async(self) -> None:
+    def _on_provider_changed(self) -> None:
+        provider = self.provider_combo.currentData()
+        if isinstance(provider, str):
+            self.llm_client.cloud_provider_override = provider
+
+    def capture_active_window_async(self, target_hwnd: int | None = None) -> None:
         """Read the active non-self window in a background thread."""
         self.status_label.setText("Reading active window via UIA...")
         manual_priv = self.private_toggle.isChecked()
@@ -363,6 +406,7 @@ class CopilotOverlay(QWidget):
         def worker() -> None:
             try:
                 ctx = read_window_context(
+                    hwnd=target_hwnd,
                     exclude_pids={os.getpid()},
                     manual_private=manual_priv,
                 )
@@ -579,6 +623,7 @@ class CopilotOverlay(QWidget):
         self.status_label.setText(msg)
 
     def _on_task_failed(self, err: str) -> None:
+        self.output_viewer.setMarkdown(f"### ⚠️ Error\n\n`{err}`")
         self.status_label.setText(f"Error: {err[:80]}")
 
     def _save_custom_template(self) -> None:

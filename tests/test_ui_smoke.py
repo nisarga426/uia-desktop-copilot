@@ -36,6 +36,7 @@ def test_floating_button_and_overlay_smoke(
     storage.save_summary_template("Quick Bullet", "Summarize in 3 bullets.")
 
     btn = FloatingAskButton()
+    assert bool(btn.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus)
     btn.show()
     screen = QGuiApplication.primaryScreen()
     if screen is not None:
@@ -97,6 +98,24 @@ def test_floating_button_and_overlay_smoke(
     overlay = CopilotOverlay(storage=storage)
     overlay.show()
     assert overlay.isVisible() is True
+
+    # Provider switcher updates LLMClient override
+    groq_idx = overlay.provider_combo.findData("groq")
+    overlay.provider_combo.setCurrentIndex(groq_idx)
+    assert overlay.llm_client.cloud_provider_override == "groq"
+
+    # Error displays directly in Markdown output viewer as well as status bar
+    overlay._on_task_failed("Gemini request failed: ReadTimeout")
+    assert "ReadTimeout" in overlay.output_viewer.toPlainText()
+    assert "ReadTimeout" in overlay.status_label.text()
+
+    # Enter key submits prompt
+    submitted: list[bool] = []
+    monkeypatch.setattr(overlay, "run_ask_or_action_async", lambda *_a: submitted.append(True))
+    overlay.prompt_input.setText("What is this error?")
+    overlay.prompt_input.returnPressed.emit()
+    assert submitted == [True]
+
     overlay.minimize_btn.click()
     assert overlay.isVisible() is False
     assert "Cloud" in overlay.badge_label.text()

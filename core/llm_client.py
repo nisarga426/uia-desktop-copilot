@@ -30,6 +30,10 @@ class LLMClientError(RuntimeError):
     """Raised on provider HTTP, timeout, or configuration errors."""
 
 
+class LLMTimeoutError(LLMClientError):
+    """Raised when an LLM HTTP request times out after retries."""
+
+
 @dataclass(frozen=True)
 class LLMResponse:
     """Normalized response from either Local Ollama or Cloud LLM."""
@@ -85,7 +89,42 @@ class HybridLLMClient:
 
     def __init__(self, config: LLMConfig = DEFAULT_LLM_CONFIG) -> None:
         self.config = config
+        self.cloud_provider_override: str | None = None
         load_dotenv(override=False)
+
+    def _build_timeout(self) -> httpx.Timeout:
+        """Build explicit connect/read/write/pool timeouts."""
+        return httpx.Timeout(
+            connect=self.config.connect_timeout_seconds,
+            read=self.config.read_timeout_seconds,
+            write=self.config.write_timeout_seconds,
+            pool=self.config.pool_timeout_seconds,
+        )
+
+    def _post_with_timeout_retry(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        json_payload: dict[str, object],
+        verify: bool = True,
+    ) -> httpx.Response:
+        """POST JSON with 1 automatic retry on ReadTimeout or ConnectTimeout."""
+        timeout = self._build_timeout()
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                with httpx.Client(verify=verify, timeout=timeout) as client:
+                    resp = client.post(url, headers=headers, json=json_payload)
+                    resp.raise_for_status()
+                    return resp
+            except (httpx.ReadTimeout, httpx.ConnectTimeout) as exc:
+                last_exc = exc
+                if attempt == 0:
+                    _LOGGER.warning("HTTP timeout on %s; retrying once.", urlparse(url).netloc)
+                    continue
+                raise LLMTimeoutError(f"Request timed out ({type(exc).__name__})") from exc
+        raise LLMTimeoutError(f"Request timed out ({type(last_exc).__name__})")
 
     def generate(
         self,
@@ -155,18 +194,20 @@ class HybridLLMClient:
             payload["format"] = "json"
 
         try:
-            with httpx.Client(timeout=self.config.request_timeout_seconds) as client:
-                resp = client.post(f"{base}/api/chat", json=payload)
-                resp.raise_for_status()
-                data = resp.json()
-                text = data["message"]["content"]
-                return LLMResponse(
-                    content=text,
-                    backend="ollama",
-                    model=model,
-                    tier_used=PrivacyTier.TIER_2_PRIVATE,
-                    redacted_for_cloud=False,
-                )
+            resp = self._post_with_timeout_retry(
+                f"{base}/api/chat",
+                json_payload=payload,
+                verify=True,
+            )
+            data = resp.json()
+            text = data["message"]["content"]
+            return LLMResponse(
+                content=text,
+                backend="ollama",
+                model=model,
+                tier_used=PrivacyTier.TIER_2_PRIVATE,
+                redacted_for_cloud=False,
+            )
         except Exception as exc:
             raise LLMClientError(f"Ollama request failed: {exc}") from exc
 
@@ -178,10 +219,20 @@ class HybridLLMClient:
         redacted: bool,
         json_mode: bool,
     ) -> LLMResponse:
-        provider = os.getenv("CLOUD_LLM_PROVIDER", self.config.cloud_provider).strip().lower()
+        provider = (
+            self.cloud_provider_override
+            or os.getenv("CLOUD_LLM_PROVIDER", self.config.cloud_provider)
+        ).strip().lower()
         if provider == "groq":
             return self._call_groq(system_prompt, user_content, tier, redacted, json_mode)
-        return self._call_gemini(system_prompt, user_content, tier, redacted, json_mode)
+
+        try:
+            return self._call_gemini(system_prompt, user_content, tier, redacted, json_mode)
+        except LLMTimeoutError:
+            if get_api_key("groq"):
+                _LOGGER.info("Gemini timed out; falling back automatically to Groq.")
+                return self._call_groq(system_prompt, user_content, tier, redacted, json_mode)
+            raise
 
     def _call_gemini(
         self,
@@ -198,6 +249,8 @@ class HybridLLMClient:
         model = os.getenv("GEMINI_MODEL", self.config.gemini_model)
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         gen_cfg: dict[str, object] = {"temperature": 0.2}
+        if "2.5" in model:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
         if json_mode:
             gen_cfg["responseMimeType"] = "application/json"
 
@@ -207,18 +260,23 @@ class HybridLLMClient:
             "generationConfig": gen_cfg,
         }
         try:
-            with httpx.Client(verify=True, timeout=self.config.request_timeout_seconds) as client:
-                resp = client.post(url, headers={"x-goog-api-key": api_key}, json=payload)
-                resp.raise_for_status()
-                data = resp.json()
-                text = data["candidates"][0]["content"]["parts"][0]["text"]
-                return LLMResponse(
-                    content=text,
-                    backend="gemini",
-                    model=model,
-                    tier_used=tier,
-                    redacted_for_cloud=redacted,
-                )
+            resp = self._post_with_timeout_retry(
+                url,
+                headers={"x-goog-api-key": api_key},
+                json_payload=payload,
+                verify=True,
+            )
+            data = resp.json()
+            text = data["candidates"][0]["content"]["parts"][0]["text"]
+            return LLMResponse(
+                content=text,
+                backend="gemini",
+                model=model,
+                tier_used=tier,
+                redacted_for_cloud=redacted,
+            )
+        except LLMTimeoutError:
+            raise
         except Exception as exc:
             raise LLMClientError(f"Gemini request failed: {type(exc).__name__}") from exc
 
@@ -248,21 +306,22 @@ class HybridLLMClient:
             payload["response_format"] = {"type": "json_object"}
 
         try:
-            with httpx.Client(verify=True, timeout=self.config.request_timeout_seconds) as client:
-                resp = client.post(
-                    url,
-                    headers={"Authorization": f"Bearer {api_key}"},
-                    json=payload,
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                text = data["choices"][0]["message"]["content"]
-                return LLMResponse(
-                    content=text,
-                    backend="groq",
-                    model=model,
-                    tier_used=tier,
-                    redacted_for_cloud=redacted,
-                )
+            resp = self._post_with_timeout_retry(
+                url,
+                headers={"Authorization": f"Bearer {api_key}"},
+                json_payload=payload,
+                verify=True,
+            )
+            data = resp.json()
+            text = data["choices"][0]["message"]["content"]
+            return LLMResponse(
+                content=text,
+                backend="groq",
+                model=model,
+                tier_used=tier,
+                redacted_for_cloud=redacted,
+            )
+        except LLMTimeoutError:
+            raise
         except Exception as exc:
             raise LLMClientError(f"Groq request failed: {type(exc).__name__}") from exc

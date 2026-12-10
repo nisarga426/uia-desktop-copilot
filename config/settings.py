@@ -36,11 +36,15 @@ class LLMConfig:
     """Default LLM provider settings for Tier 2 (Local) and Tier 3 (Cloud)."""
 
     cloud_provider: str = "gemini"  # "gemini" | "groq"
-    gemini_model: str = "gemini-3.5-flash"
+    gemini_model: str = "gemini-2.5-flash"
     groq_model: str = "llama-3.3-70b-versatile"
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "llama3.2"
-    request_timeout_seconds: float = 30.0
+    request_timeout_seconds: float = 60.0
+    connect_timeout_seconds: float = 10.0
+    read_timeout_seconds: float = 60.0
+    write_timeout_seconds: float = 10.0
+    pool_timeout_seconds: float = 10.0
 
 
 DEFAULT_HOTKEYS = HotkeyConfig()
