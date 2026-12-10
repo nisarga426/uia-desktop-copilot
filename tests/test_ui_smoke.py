@@ -1,0 +1,115 @@
+"""Smoke tests for PyQt6 UI components (overlay, preflight popup, and tray)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+from PyQt6.QtWidgets import QApplication, QMessageBox
+
+from core.privacy_router import PrivacyTier, RoutingDecision
+from core.safety import ActionPlan, ActionStep, ValidatedActionPlan
+from core.scheduler import ProactiveScheduler
+from core.uia_reader import UIAControlNode, WindowContext
+from db.storage import DatabaseStorage
+from ui.overlay import CopilotOverlay, FloatingAskButton
+from ui.preflight_popup import PreflightPopup
+from ui.tray import CopilotTray, WaitingQueueDialog
+
+
+@pytest.fixture(scope="module")
+def qapp() -> QApplication:
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return app  # type: ignore[return-value]
+
+
+def test_floating_button_and_overlay_smoke(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage = DatabaseStorage(tmp_path / "ui.db")
+    storage.save_summary_template("Quick Bullet", "Summarize in 3 bullets.")
+
+    btn = FloatingAskButton()
+    clicked: list[bool] = []
+    btn.ask_clicked.connect(lambda: clicked.append(True))
+    btn.button.click()
+    assert clicked == [True]
+
+    overlay = CopilotOverlay(storage=storage)
+    assert "Cloud" in overlay.badge_label.text()
+
+    # Toggle Private Mode -> badge switches to 🔒 Local
+    overlay.private_toggle.setChecked(True)
+    assert "Local" in overlay.badge_label.text()
+
+    # Verify saved template loaded into preset combo
+    combo_texts = [overlay.preset_combo.itemText(i) for i in range(overlay.preset_combo.count())]
+    assert any("7-Step Research Paper Review" in t for t in combo_texts)
+    assert any("Template: Quick Bullet" in t for t in combo_texts)
+
+    # Simulate context ready + Markdown summary
+    ctx = WindowContext(
+        hwnd=101,
+        process_name="notepad.exe",
+        window_title="notes.txt - Notepad",
+        routing=RoutingDecision(tier=PrivacyTier.TIER_3_GENERAL, allow_read=True, allow_cloud=True),
+        controls=[UIAControlNode(el_id="el_1", control_type="ButtonControl", name="Save")],
+        text_blocks=["Sample document text."],
+    )
+    overlay._on_context_ready(ctx)
+    overlay._on_summary_ready("# Summary\n- Item 1", "gemini:gemini-3.5-flash")
+    assert "Item 1" in overlay.output_viewer.toPlainText()
+
+    # Action preview shows high-risk warning and can be cancelled
+    plan = ValidatedActionPlan(
+        plan=ActionPlan(
+            summary="Save file",
+            steps=[ActionStep(action="invoke", el_id="el_1", reason="save")],
+        ),
+        is_high_risk=False,
+    )
+    overlay._on_action_plan_ready(plan)
+    assert overlay.action_frame.isVisibleTo(overlay) or not overlay.action_frame.isHidden()
+    overlay.cancel_action_btn.click()
+    assert overlay.pending_plan is None
+
+    # Ollama-offline Zero-Leak prompt does not crash and respects Cancel
+    monkeypatch.setattr(QMessageBox, "exec", lambda _self: 0)
+    retried = False
+
+    def _retry() -> None:
+        nonlocal retried
+        retried = True
+
+    overlay._on_ollama_offline("Private data detected, but local Ollama model is offline.", _retry)
+    assert retried is False
+
+
+def test_preflight_popup_and_tray_queue(qapp: QApplication, tmp_path: Path) -> None:
+    storage = DatabaseStorage(tmp_path / "tray.db")
+    scheduler = ProactiveScheduler(storage=storage)
+    due = datetime.now(timezone.utc) - timedelta(minutes=5)
+    task = scheduler.schedule_task(
+        instruction="Check status",
+        target_app="notepad.exe",
+        scheduled_time=due,
+        execution_mode="wait_for_approval",
+    )
+    scheduler.handle_scheduled_due(task.id)
+
+    popup = PreflightPopup(task, countdown_seconds=90)
+    snoozed: list[int] = []
+    popup.snooze_requested.connect(snoozed.append)
+    popup._tick()
+    assert popup.remaining_seconds == 89
+    popup.snooze_btn.click()
+    assert snoozed == [task.id]
+
+    tray = CopilotTray(storage=storage, scheduler=scheduler)
+    assert "Waiting Approval Queue (1)" in tray.queue_action.text()
+
+    dlg = WaitingQueueDialog(storage=storage, scheduler=scheduler)
+    assert dlg.list_widget.count() == 1

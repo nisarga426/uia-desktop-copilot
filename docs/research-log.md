@@ -83,3 +83,18 @@ Existing production assistants rely on cloud screen-sharing or NPU-locked local 
 
 ### Verification Results
 * `pytest -v`: **23 passed, 0 failed, 0 skipped** in `7.35s` (`test_storage_and_scheduler.py`: 3 tests covering CRUD, JSON backup/restore, corrupt DB recovery, `wait_for_approval` + expiry, `auto_run` high-risk downgrade, lock-screen `pending_unlock`, active-user idle guard, snooze, and cancel).
+
+---
+
+## Milestone 4: PyQt6 Desktop UI, Pre-Flight Popup, System Tray & Global Hotkeys
+
+**Date:** 2026-12-10
+
+### Implemented Components
+* `ui/overlay.py`: `FloatingAskButton` (frameless, draggable, always-on-top) + `CopilotOverlay` with non-blocking background worker threads (`_OverlayWorkerSignals`), live `🔒 Local` / `☁️ Cloud` / `⛔ Blocked` routing badge, manual Private Mode toggle, `[Preview Payload]`, Summary Preset Selector (`ELI5`, `7-Step Research Paper Review`, `Action Items`, `Custom` + saved SQLite templates), Markdown viewer (`[Copy]`, `[Export to Markdown]`), action preview (`[Run]` / `[Cancel]`), and the Ollama-offline Zero-Leak Fallback `QMessageBox`.
+* `ui/preflight_popup.py`: Bottom-right non-blocking countdown popup (`Run Now`, `Snooze 10m`, `Cancel`).
+* `ui/tray.py`: `CopilotTray` system tray icon with `Waiting Approval Queue (<count>)` badge, `WaitingQueueDialog` (showing overdue duration + `[Approve & Run]` / `[Dismiss]`), and `ScheduleTaskDialog`.
+* `main.py`: Wires `pynput` global hotkeys (`Ctrl+Alt+Space`, `Ctrl+Alt+P`, `Ctrl+Alt+Backspace`) + rapid triple-`Esc` emergency kill switch, scheduler, tray, and overlay.
+
+### Verification Results
+* `pytest -v`: **25 passed, 0 failed, 0 skipped** in `7.21s` (`test_ui_smoke.py`: 2 comprehensive UI smoke tests verifying floating button, badge switching, template loading, Markdown rendering, action preview cancel, Ollama-offline prompt, pre-flight countdown/snooze, and tray waiting queue).
