@@ -1,0 +1,37 @@
+# Research Log — Zero-Screenshot Windows AI Copilot
+
+## Milestone 0: Problem Validation, Related Work & Architecture
+
+**Date:** 2026-12-10
+
+### 1. Problem Statement & Motivation
+Everyday Windows users, researchers, and privacy-sensitive professionals need an OS-level copilot that works across native desktop apps and browser tabs without capturing, storing, or uploading screen pixels. Screenshot-based assistants suffer from:
+1. **Privacy & Compliance Risk:** Capturing raw pixels exposes background notifications, adjacent windows, and sensitive fields.
+2. **Token Cost:** Vision-Language Models (VLMs) consume ~850–1,700+ image tokens per screenshot step (often 2,000–5,000 total tokens/step in multi-step loops).
+3. **Latency & Hardware Lock-in:** VLM image encoding adds latency; local snapshot tools like Windows Recall require Copilot+ PCs (40+ TOPS NPU).
+4. **Viewport Blindness:** Screenshots only capture the visible viewport, missing off-screen PDF/document text and programmatic UI states (`IsPassword`, `IsEnabled`).
+
+### 2. Related Work & Separated Citations
+* **Microsoft UFO (UI-Focused Agent for Windows OS Interaction):** Chaoyun Zhang et al., *arXiv:2402.07939* (2024). Introduces a dual-agent framework (`HostAgent` + `AppAgent`) using Windows UI Automation (UIA) alongside Vision-Language Models (`visual_mode: true`, annotated screenshots) to ground and execute desktop actions.
+* **Microsoft UFO2 (The Desktop AgentOS):** Subsequent evolution of UFO adding `Win32`/`WinCOM` deep API integration, hybrid GUI-API control detection (UIA + visual grounding fallback), speculative multi-action planning, and Picture-in-Picture (PiP) virtual desktop isolation. Still relies on visual/VLM grounding when UIA nodes are insufficient.
+* **Microsoft Copilot Vision (Windows):** Opt-in live screen-sharing mode sending visual screen streams to Microsoft cloud models for analysis.
+* **Windows Recall:** Periodic local screenshot capture indexed on-device via 40+ TOPS NPU with VBS Enclaves and Windows Hello ESS encryption; passive timeline search rather than an interactive cross-app action/summarizer copilot.
+* **Screenshot Computer-Use Agents (Anthropic Computer Use, OpenAI Operator, OSWorld):** Rely on continuous screenshot → VLM → pixel coordinate loops (`click(x, y)`), incurring high token overhead (~100k+ tokens on long workflows) and cloud image transmission.
+
+### 3. Research Gap
+Existing production assistants rely on cloud screen-sharing or NPU-locked local snapshots, while research agents (UFO, UFO2, OSWorld) still depend on screenshots/VLMs as primary or fallback observation channels. Our system targets a **strictly zero-screenshot, hardware-agnostic Windows OS copilot** combining:
+1. Pruned UIA accessibility trees + `PyMuPDF` full-document extraction,
+2. Deterministic 3-tier hybrid privacy routing (Blocked / Local Ollama / Cloud) with Zero-Leak Fallback, and
+3. Human-in-the-loop UIA execution + lock-screen-aware proactive scheduling.
+
+### 4. Known Limitations (Tracked Honestly)
+* Apps with poor or missing UIA accessibility trees (some games, custom-drawn canvases, or unlabelled Electron apps) cannot be deeply inspected without screenshots.
+* Very large UIA trees (e.g., dense browsers or spreadsheets) require strict depth/node pruning to stay fast and token-efficient.
+* Local CPU-only Ollama inference has higher latency and lower structured-output reliability than cloud frontier models.
+
+### 5. Success Metrics (Baseline Targets)
+1. **Token Efficiency:** ≥75% fewer tokens per request (pruned UIA JSON vs. mathematical VLM image-token baseline for the same window resolution).
+2. **End-to-End Latency:** Median & p95 latency (Cloud vs. Local Ollama).
+3. **Action Success Rate:** Pass rate (%) on a fixed multi-app Windows benchmark suite.
+4. **Summary Quality:** Structural adherence (e.g., 7-step research review) and factual grounding.
+5. **Privacy Guarantee:** 0% screenshot capture/upload; 0% Tier 1/Tier 2 cloud leakage.
