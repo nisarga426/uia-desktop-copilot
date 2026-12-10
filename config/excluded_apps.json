@@ -1,0 +1,32 @@
+{
+  "description": "Tier 1 (Blocked): Applications, domains, and window titles that must NEVER be read or sent to any LLM.",
+  "process_names": [
+    "bitwarden.exe",
+    "keepass.exe",
+    "keepassxc.exe",
+    "1password.exe",
+    "lastpass.exe",
+    "dashlane.exe",
+    "enpass.exe",
+    "roboform.exe",
+    "authy.exe"
+  ],
+  "url_domains": [
+    "chase.com",
+    "bankofamerica.com",
+    "wellsfargo.com",
+    "citibank.com",
+    "hdfcbank.com",
+    "icicibank.com",
+    "onlinesbi.sbi",
+    "axisbank.com",
+    "kotak.com",
+    "paypal.com",
+    "stripe.com",
+    "accounts.google.com/signin",
+    "login.microsoftonline.com"
+  ],
+  "title_patterns": [
+    "(?i)\\b(password\\s*manager|bitwarden|keepass|1password|internet\\s*banking|netbanking|credit\\s*card|cvv|incognito|inprivate)\\b"
+  ]
+}

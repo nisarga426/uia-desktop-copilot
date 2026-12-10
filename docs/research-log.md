@@ -35,3 +35,20 @@ Existing production assistants rely on cloud screen-sharing or NPU-locked local 
 3. **Action Success Rate:** Pass rate (%) on a fixed multi-app Windows benchmark suite.
 4. **Summary Quality:** Structural adherence (e.g., 7-step research review) and factual grounding.
 5. **Privacy Guarantee:** 0% screenshot capture/upload; 0% Tier 1/Tier 2 cloud leakage.
+
+---
+
+## Milestone 1: Zero-Screenshot UIA Reader, Document Extractor & Deterministic Privacy Router
+
+**Date:** 2026-12-10
+
+### Implemented Components
+* `config/excluded_apps.json` & `config/private_apps.json`: Tier 1 (Blocked) and Tier 2 (Private) deterministic rulesets (process names, URL domains, title regexes).
+* `core/privacy_router.py`: Pre-read metadata classifier (`classify_metadata`) + full context classifier (`classify_context`) with PII regexes (email, phone, card, SSN/Aadhaar/PAN patterns) and manual Private Mode toggle.
+* `core/uia_reader.py`: Dedicated COM-initialized worker thread (`UIAutomationInitializerInThread()`) extracting pruned UIA JSON (`el_1`..`el_N`), enforcing Tier 1 pre-read blocking and immediate `IsPassword=true` redaction (`[REDACTED_PASSWORD]`).
+* `core/doc_extractor.py`: Local PDF full-text extraction via `pymupdf` (`file:///` URL and Windows path resolution) with UIA `TextPattern` fallback and overlap chunking.
+* `scripts/cli_inspect.py`: Standalone CLI tool to inspect any window and print pruned JSON + privacy tier.
+
+### Verification Results
+* `pytest -v`: **12 passed, 0 failed, 0 skipped** (`test_doc_extractor.py`: 4, `test_privacy_router.py`: 5, `test_uia_reader.py`: 3 against isolated Notepad and PyQt6 windows).
+* Verified `SuperSecret123!` in an isolated PyQt6 `EchoMode.Password` field is redacted to `[REDACTED_PASSWORD]` and Tier 1 window titles return `blocked=True` with empty `controls` and `text_blocks`.

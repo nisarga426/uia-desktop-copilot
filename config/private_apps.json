@@ -1,0 +1,30 @@
+{
+  "description": "Tier 2 (Private): Applications, domains, and window titles strictly routed to the local Ollama LLM.",
+  "process_names": [
+    "whatsapp.exe",
+    "whatsapp.root.exe",
+    "slack.exe",
+    "ms-teams.exe",
+    "teams.exe",
+    "thunderbird.exe",
+    "olk.exe",
+    "outlook.exe",
+    "telegram.exe",
+    "signal.exe",
+    "discord.exe",
+    "excel.exe",
+    "winword.exe"
+  ],
+  "url_domains": [
+    "mail.google.com",
+    "outlook.live.com",
+    "outlook.office.com",
+    "web.whatsapp.com",
+    "app.slack.com",
+    "teams.microsoft.com",
+    "discord.com"
+  ],
+  "title_patterns": [
+    "(?i)\\b(inbox|gmail|outlook|whatsapp|slack|teams|confidential|salary|payroll|tax\\s*return|invoice|medical|patient)\\b"
+  ]
+}
