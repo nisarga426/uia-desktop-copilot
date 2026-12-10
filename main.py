@@ -61,6 +61,7 @@ def main() -> int:
     def _summon() -> None:
         overlay.show()
         overlay.raise_()
+        overlay.activateWindow()
         overlay.capture_active_window_async()
 
     def _toggle_private() -> None:

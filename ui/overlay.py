@@ -8,7 +8,8 @@ import threading
 from pathlib import Path
 from typing import Callable
 
-from PyQt6.QtCore import QObject, QPoint, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QPoint, Qt, pyqtSignal
+from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -53,10 +54,13 @@ class FloatingAskButton(QWidget):
     """Small, draggable, always-on-top floating trigger button."""
 
     ask_clicked = pyqtSignal()
+    _DRAG_THRESHOLD_PX = 6
 
     def __init__(self) -> None:
         super().__init__()
         self._drag_pos: QPoint | None = None
+        self._press_global_pos: QPoint | None = None
+        self._did_drag: bool = False
         self.setWindowFlags(
             Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.FramelessWindowHint
@@ -74,21 +78,86 @@ class FloatingAskButton(QWidget):
             "QPushButton:hover { background-color: #388bfd; }"
         )
         self.button.clicked.connect(self.ask_clicked.emit)
+        self.button.installEventFilter(self)
         layout.addWidget(self.button)
         self.adjustSize()
+        self._dock_bottom_right()
+
+    def _dock_bottom_right(self, margin: int = 24) -> None:
+        """Position the floating button in the bottom-right corner of the primary screen."""
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            x = geo.right() - self.width() - margin
+            y = geo.bottom() - self.height() - margin
+            self.move(max(geo.left(), x), max(geo.top(), y))
+
+    def _clamp_to_screen(self, pos: QPoint) -> QPoint:
+        """Clamp target widget position within the primary screen's available geometry."""
+        screen = QGuiApplication.primaryScreen()
+        if screen is None:
+            return pos
+        geo = screen.availableGeometry()
+        max_x = max(geo.left(), geo.right() - self.width())
+        max_y = max(geo.top(), geo.bottom() - self.height())
+        return QPoint(
+            max(geo.left(), min(pos.x(), max_x)),
+            max(geo.top(), min(pos.y(), max_y)),
+        )
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # type: ignore[override]
+        """Enable dragging directly on the child QPushButton with a 6px threshold."""
+        if obj is self.button:
+            etype = event.type()
+            if etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:  # type: ignore[attr-defined]
+                self._press_global_pos = event.globalPosition().toPoint()  # type: ignore[attr-defined]
+                self._drag_pos = self._press_global_pos - self.frameGeometry().topLeft()
+                self._did_drag = False
+            elif etype == QEvent.Type.MouseMove and self._drag_pos is not None:
+                if event.buttons() & Qt.MouseButton.LeftButton:  # type: ignore[attr-defined]
+                    gpos = event.globalPosition().toPoint()  # type: ignore[attr-defined]
+                    if (
+                        self._press_global_pos is not None
+                        and (gpos - self._press_global_pos).manhattanLength() >= self._DRAG_THRESHOLD_PX
+                    ):
+                        self._did_drag = True
+                        self.move(self._clamp_to_screen(gpos - self._drag_pos))
+                        return True
+            elif etype == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:  # type: ignore[attr-defined]
+                was_drag = self._did_drag
+                self._drag_pos = None
+                self._press_global_pos = None
+                self._did_drag = False
+                if was_drag:
+                    self.button.setDown(False)
+                    return True
+        return super().eventFilter(obj, event)
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
         if event.button() == Qt.MouseButton.LeftButton:
-            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._press_global_pos = event.globalPosition().toPoint()
+            self._drag_pos = self._press_global_pos - self.frameGeometry().topLeft()
+            self._did_drag = False
             event.accept()
 
     def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
         if self._drag_pos is not None and event.buttons() & Qt.MouseButton.LeftButton:
-            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            gpos = event.globalPosition().toPoint()
+            if (
+                self._press_global_pos is not None
+                and (gpos - self._press_global_pos).manhattanLength() >= self._DRAG_THRESHOLD_PX
+            ):
+                self._did_drag = True
+                self.move(self._clamp_to_screen(gpos - self._drag_pos))
             event.accept()
 
     def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
+        was_drag = self._did_drag
         self._drag_pos = None
+        self._press_global_pos = None
+        self._did_drag = False
+        if not was_drag and event.button() == Qt.MouseButton.LeftButton:
+            self.ask_clicked.emit()
         super().mouseReleaseEvent(event)
 
 
@@ -139,11 +208,17 @@ class CopilotOverlay(QWidget):
         self.refresh_ctx_btn = QPushButton("Read Active Window")
         self.refresh_ctx_btn.clicked.connect(self.capture_active_window_async)
 
+        self.minimize_btn = QPushButton("—")
+        self.minimize_btn.setToolTip("Minimize to floating button & tray")
+        self.minimize_btn.setFixedWidth(28)
+        self.minimize_btn.clicked.connect(self.hide)
+
         header.addWidget(self.badge_label)
         header.addWidget(self.private_toggle)
         header.addStretch()
         header.addWidget(self.preview_payload_btn)
         header.addWidget(self.refresh_ctx_btn)
+        header.addWidget(self.minimize_btn)
         root.addLayout(header)
 
         # Target window info bar

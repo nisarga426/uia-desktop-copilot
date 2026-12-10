@@ -6,6 +6,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+from PyQt6.QtCore import QEvent, QPointF, Qt
+from PyQt6.QtGui import QGuiApplication, QMouseEvent
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
 from core.privacy_router import PrivacyTier, RoutingDecision
@@ -34,12 +36,69 @@ def test_floating_button_and_overlay_smoke(
     storage.save_summary_template("Quick Bullet", "Summarize in 3 bullets.")
 
     btn = FloatingAskButton()
+    btn.show()
+    screen = QGuiApplication.primaryScreen()
+    if screen is not None:
+        geo = screen.availableGeometry()
+        assert btn.x() >= geo.left()
+        assert btn.y() >= geo.top()
+
     clicked: list[bool] = []
     btn.ask_clicked.connect(lambda: clicked.append(True))
+
+    # Dragging >= 6px moves FloatingAskButton without firing ask_clicked
+    start_pos = btn.pos()
+    local_pt = QPointF(10, 10)
+    g0 = btn.button.mapToGlobal(local_pt.toPoint())
+    g_start = QPointF(g0)
+    g_end = QPointF(g0.x() - 40, g0.y() - 30)
+
+    QApplication.sendEvent(
+        btn.button,
+        QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            local_pt,
+            g_start,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        ),
+    )
+    QApplication.sendEvent(
+        btn.button,
+        QMouseEvent(
+            QEvent.Type.MouseMove,
+            local_pt,
+            g_end,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        ),
+    )
+    QApplication.sendEvent(
+        btn.button,
+        QMouseEvent(
+            QEvent.Type.MouseButtonRelease,
+            local_pt,
+            g_end,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        ),
+    )
+    assert btn.pos() != start_pos
+    assert clicked == []
+
+    # Stationary click fires ask_clicked
     btn.button.click()
     assert clicked == [True]
+    btn.close()
 
     overlay = CopilotOverlay(storage=storage)
+    overlay.show()
+    assert overlay.isVisible() is True
+    overlay.minimize_btn.click()
+    assert overlay.isVisible() is False
     assert "Cloud" in overlay.badge_label.text()
 
     # Toggle Private Mode -> badge switches to 🔒 Local
