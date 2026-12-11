@@ -144,6 +144,7 @@ def test_gemini_thinking_budget_zero_and_timeout_retry(monkeypatch: pytest.Monke
     monkeypatch.setattr(httpx, "Client", FakeHttpxClient)
 
     client = HybridLLMClient()
+    monkeypatch.setattr(client, "_find_any_online_local", lambda: None)
     routing = RoutingDecision(tier=PrivacyTier.TIER_3_GENERAL, allow_read=True, allow_cloud=True)
     resp = client.generate(routing, "sys", "Summarize this")
     assert attempts == 2
@@ -155,6 +156,7 @@ def test_gemini_thinking_budget_zero_and_timeout_retry(monkeypatch: pytest.Monke
 def test_cloud_auto_fallback_to_groq_on_gemini_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(llm_mod, "get_api_key", lambda p: "fake-key" if p in {"gemini", "groq"} else None)
     client = HybridLLMClient()
+    monkeypatch.setattr(client, "_find_any_online_local", lambda: None)
 
     def timeout_gemini(*_args, **_kwargs) -> LLMResponse:
         raise LLMTimeoutError("Request timed out (ReadTimeout)")
@@ -181,7 +183,7 @@ def test_auto_mode_falls_through_from_cloud_error_to_local_ai(monkeypatch: pytes
     from core.local_discovery import LocalRuntime
 
     monkeypatch.setattr(llm_mod, "get_api_key", lambda p: "fake-key" if p == "gemini" else None)
-    client = HybridLLMClient()
+    client = HybridLLMClient(prefer_local_in_auto=False)
     monkeypatch.setattr(client, "_call_cloud", lambda *_a, **_k: (_ for _ in ()).throw(LLMTimeoutError("timeout")))
     monkeypatch.setattr(
         client,
@@ -204,3 +206,35 @@ def test_auto_mode_falls_through_from_cloud_error_to_local_ai(monkeypatch: pytes
     resp = client.generate(routing, "sys", "Hello")
     assert resp.backend == "ollama"
     assert resp.content == "Local fallthrough reply"
+
+
+def test_auto_mode_prefers_local_first_without_calling_cloud(monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.local_discovery import LocalRuntime
+
+    monkeypatch.setattr(llm_mod, "get_api_key", lambda p: "fake-key" if p == "gemini" else None)
+    client = HybridLLMClient(prefer_local_in_auto=True)
+    monkeypatch.setattr(
+        client,
+        "_call_cloud",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("Cloud should not be called when local is online")),
+    )
+    monkeypatch.setattr(
+        client,
+        "_find_any_online_local",
+        lambda: (LocalRuntime("ollama", "Ollama", "http://127.0.0.1:11434", "ollama", ["llama3.2"]), "llama3.2"),
+    )
+    monkeypatch.setattr(
+        client,
+        "_call_local_runtime",
+        lambda rt, model, *_a, **_k: LLMResponse(
+            content="Local-first reply",
+            backend=rt.name,
+            model=model,
+            tier_used=PrivacyTier.TIER_3_GENERAL,
+        ),
+    )
+
+    routing = RoutingDecision(tier=PrivacyTier.TIER_3_GENERAL, allow_read=True, allow_cloud=True)
+    resp = client.generate(routing, "sys", "What is on my screen?")
+    assert resp.backend == "ollama"
+    assert resp.content == "Local-first reply"

@@ -174,13 +174,15 @@ def test_floating_button_and_webengine_drawer_bridge(
         text_blocks=["Sample document <script>alert(1)</script> text."],
     )
     overlay._on_context_ready(ctx)
-    assert target_events[-1][1] == "notepad.exe"
+    assert "notepad.exe" in target_events[-1][1]
+    assert "chars" in target_events[-1][1]
 
     overlay.bridge.preview_payload()
     assert "<untrusted_data" in previews[-1][1]
 
-    overlay._on_summary_ready("# Summary\n- Item 1", "gemini:gemini-2.5-flash")
+    overlay._on_summary_ready("# Summary\n- Item 1", "ollama:llama3.2")
     assert responses[-1][0] == "# Summary\n- Item 1"
+    assert privacy_events[-1] == ("tier-local", "🔒 Local (ollama:llama3.2)")
 
     # Error emits to bridge feed
     overlay._on_task_failed("Gemini request failed: ReadTimeout")
@@ -261,7 +263,7 @@ def test_overlay_live_progress_stop_button_and_worker_error_cleanup(
         process_name="notepad.exe",
         window_title="demo.txt - Notepad",
         routing=RoutingDecision(tier=PrivacyTier.TIER_3_GENERAL, allow_read=True, allow_cloud=True),
-        text_blocks=["Hello world"],
+        text_blocks=["Hello world from the isolated test editor window."],
     )
     overlay._on_context_ready(ctx)
 
@@ -294,6 +296,82 @@ def test_overlay_live_progress_stop_button_and_worker_error_cleanup(
     assert busy_events[-1][0] is False
     assert any("Aborted" in e for e in errors)
     GLOBAL_KILL_SWITCH.reset()
+    overlay.dispose()
+    overlay.close()
+    qapp.processEvents()
+
+
+def test_electron_textpattern_fallback_and_empty_context_notice(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from core.uia_reader import _read_control_value
+
+    class FakeTextRange:
+        def GetText(self, length: int) -> str:
+            assert length == -1
+            return "Electron Document Content via TextPattern"
+
+    class FakeTextPattern:
+        DocumentRange = FakeTextRange()
+
+    class FakeLegacyPattern:
+        Value = ""
+        Description = "Legacy Electron Pane Description"
+        Name = ""
+
+    class FakeElectronDocControl:
+        def GetValuePattern(self):
+            return None
+
+        def GetTextPattern(self):
+            return FakeTextPattern()
+
+        def GetLegacyIAccessiblePattern(self):
+            return None
+
+    class FakeLegacyControl:
+        def GetValuePattern(self):
+            return None
+
+        def GetTextPattern(self):
+            return None
+
+        def GetLegacyIAccessiblePattern(self):
+            return FakeLegacyPattern()
+
+    assert _read_control_value(FakeElectronDocControl(), is_password=False) == "Electron Document Content via TextPattern"  # type: ignore[arg-type]
+    assert _read_control_value(FakeLegacyControl(), is_password=False) == "Legacy Electron Pane Description"  # type: ignore[arg-type]
+
+    # Empty/low UIA text (< 20 chars) emits clear UI notice without calling LLM
+    storage = DatabaseStorage(tmp_path / "empty_ctx.db")
+    overlay = CopilotOverlay(storage=storage)
+    overlay._fg_timer.stop()
+
+    errors: list[str] = []
+    overlay.bridge.errorReceived.connect(errors.append)
+    monkeypatch.setattr(
+        overlay.llm_client,
+        "generate",
+        lambda **_k: (_ for _ in ()).throw(AssertionError("LLM should not be called on empty context")),
+    )
+
+    low_ctx = WindowContext(
+        hwnd=303,
+        process_name="antigravity.exe",
+        window_title="Antigravity",
+        routing=RoutingDecision(tier=PrivacyTier.TIER_3_GENERAL, allow_read=True, allow_cloud=True),
+        text_blocks=["Antigravity"],
+    )
+    overlay._on_context_ready(low_ctx)
+    overlay.bridge.ask_or_plan("What is happening on my screen?", False)
+
+    deadline = time.time() + 2.0
+    while not errors and time.time() < deadline:
+        qapp.processEvents()
+        time.sleep(0.05)
+
+    assert len(errors) == 1
+    assert "almost no readable text via Windows UIA" in errors[0]
     overlay.dispose()
     overlay.close()
     qapp.processEvents()

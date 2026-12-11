@@ -24,8 +24,9 @@ class HotkeyConfig:
 class UIALimits:
     """Pruning bounds to keep UIA JSON compact and latency low."""
 
-    max_tree_depth: int = 6
-    max_nodes: int = 120
+    max_tree_depth: int = 10
+    electron_max_tree_depth: int = 14
+    max_nodes: int = 240
     max_text_chars: int = 12000
     max_doc_chars: int = 50000
     uia_timeout_seconds: float = 5.0

@@ -99,8 +99,13 @@ def is_ollama_running(base_url: str = DEFAULT_LLM_CONFIG.ollama_base_url) -> boo
 class HybridLLMClient:
     """Routes LLM requests strictly through PrivacyTier rules."""
 
-    def __init__(self, config: LLMConfig = DEFAULT_LLM_CONFIG) -> None:
+    def __init__(
+        self,
+        config: LLMConfig = DEFAULT_LLM_CONFIG,
+        prefer_local_in_auto: bool = True,
+    ) -> None:
         self.config = config
+        self.prefer_local_in_auto = prefer_local_in_auto
         self.cloud_provider_override: str | None = None
         self.backend_selection: str = "auto"
         load_dotenv(override=False)
@@ -185,7 +190,12 @@ class HybridLLMClient:
             model = self.config.gemini_model if prov == "gemini" else self.config.groq_model
             return "tier-cloud", f"☁️ Cloud ({model})"
 
-        # Auto mode on Tier 3
+        # Auto mode on Tier 3: prefer local runtime when available, else Cloud
+        if self.prefer_local_in_auto and cached_local_runtimes:
+            rt = cached_local_runtimes[0]
+            model = rt.models[0] if rt.models else self.config.ollama_model
+            return "tier-local", f"🔒 Local (Auto: {rt.display_name}: {model})"
+
         if get_api_key("gemini") or get_api_key("groq"):
             prov = os.getenv("CLOUD_LLM_PROVIDER", self.config.cloud_provider).strip().lower()
             model = self.config.gemini_model if prov == "gemini" else self.config.groq_model
@@ -317,7 +327,31 @@ class HybridLLMClient:
             )
 
         errors: list[str] = []
-        if has_cloud_key:
+
+        # Local-first Auto on Tier 3: run discovered local AI before Cloud to prevent stalls
+        if self.prefer_local_in_auto and not GLOBAL_KILL_SWITCH.is_aborted():
+            any_local = self._find_any_online_local()
+            if any_local is not None:
+                rt, model = any_local
+                _LOGGER.info("Auto selected backend (local-first): %s (%s)", rt.display_name, model)
+                try:
+                    wrapped = wrap_untrusted_context(untrusted_context) if untrusted_context else ""
+                    full_user = f"{user_prompt}\n\n{wrapped}".strip()
+                    resp = self._call_local_runtime(rt, model, system_prompt, full_user, json_mode)
+                    return LLMResponse(
+                        content=resp.content,
+                        backend=resp.backend,
+                        model=resp.model,
+                        tier_used=PrivacyTier.TIER_3_GENERAL,
+                        redacted_for_cloud=False,
+                    )
+                except LLMClientError as exc:
+                    if GLOBAL_KILL_SWITCH.is_aborted():
+                        raise
+                    errors.append(f"{rt.display_name}: {exc}")
+                    _LOGGER.warning("Auto Local backend failed (%s); falling back.", exc)
+
+        if has_cloud_key and not GLOBAL_KILL_SWITCH.is_aborted():
             prov = os.getenv("CLOUD_LLM_PROVIDER", self.config.cloud_provider).strip().lower()
             _LOGGER.info("Auto selected backend: Cloud (%s)", prov)
             try:
@@ -338,12 +372,12 @@ class HybridLLMClient:
                 errors.append(f"Cloud: {exc}")
                 _LOGGER.warning("Auto Cloud backend failed (%s); checking Local/Chatbot.", exc)
 
-        # Zero-Key / Fallback for Tier 3: try discovered local AI, then open desktop chatbot
-        if not GLOBAL_KILL_SWITCH.is_aborted():
+        # Fallback if prefer_local_in_auto was False or local wasn't tried yet
+        if not self.prefer_local_in_auto and not GLOBAL_KILL_SWITCH.is_aborted():
             any_local = self._find_any_online_local()
             if any_local is not None:
                 rt, model = any_local
-                _LOGGER.info("Auto selected backend: %s (%s)", rt.display_name, model)
+                _LOGGER.info("Auto fallback selected backend: %s (%s)", rt.display_name, model)
                 try:
                     wrapped = wrap_untrusted_context(untrusted_context) if untrusted_context else ""
                     full_user = f"{user_prompt}\n\n{wrapped}".strip()

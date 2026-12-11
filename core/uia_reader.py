@@ -38,7 +38,27 @@ _TEXT_CONTROL_TYPES = {
     "TextControl",
     "DocumentControl",
     "EditControl",
+    "PaneControl",
+    "GroupControl",
+    "CustomControl",
+    "ListItemControl",
 }
+
+_ELECTRON_CHROMIUM_PROCESSES = frozenset(
+    {
+        "antigravity.exe",
+        "chrome.exe",
+        "msedge.exe",
+        "code.exe",
+        "electron.exe",
+        "slack.exe",
+        "discord.exe",
+        "teams.exe",
+        "ms-teams.exe",
+        "notion.exe",
+        "obsidian.exe",
+    }
+)
 
 
 @dataclass
@@ -112,7 +132,39 @@ def _safe_str(value: Any, max_len: int = 500) -> str:
     return text
 
 
-def _read_control_value(control: auto.Control, is_password: bool) -> str | None:
+def get_non_chrome_char_count(context: WindowContext) -> int:
+    """Return total character count of extracted text blocks excluding window title chrome."""
+    title_norm = (context.window_title or "").strip()
+    total = 0
+    for block in context.text_blocks:
+        cleaned = block.strip()
+        if cleaned and cleaned != title_norm:
+            total += len(cleaned)
+    return total
+
+
+def _read_legacy_iaccessible_text(control: auto.Control) -> str | None:
+    """Fallback text extraction via LegacyIAccessibilityPattern for Electron/custom controls."""
+    try:
+        lp = control.GetLegacyIAccessiblePattern()
+        if lp is None:
+            return None
+        for attr in ("Value", "Description", "Name"):
+            raw = getattr(lp, attr, None)
+            if raw:
+                cleaned = _safe_str(raw, max_len=2000)
+                if cleaned:
+                    return cleaned
+    except Exception:
+        return None
+    return None
+
+
+def _read_control_value(
+    control: auto.Control,
+    is_password: bool,
+    max_chars: int = 4000,
+) -> str | None:
     """Safely extract control value/text, redacting password fields immediately."""
     if is_password:
         return REDACTED_PASSWORD
@@ -122,20 +174,22 @@ def _read_control_value(control: auto.Control, is_password: bool) -> str | None:
         if vp is not None:
             val = vp.Value
             if val is not None:
-                return _safe_str(val, max_len=2000)
+                cleaned = _safe_str(val, max_len=min(2000, max_chars))
+                if cleaned:
+                    return cleaned
     except Exception:
         pass
 
     try:
         tp = control.GetTextPattern()
         if tp is not None:
-            doc_text = tp.DocumentRange.GetText(4000)
+            doc_text = tp.DocumentRange.GetText(-1)
             if doc_text:
-                return _safe_str(doc_text, max_len=4000)
+                return _safe_str(doc_text, max_len=max_chars)
     except Exception:
         pass
 
-    return None
+    return _read_legacy_iaccessible_text(control)
 
 
 def _read_toggle_state(control: auto.Control) -> str | None:
@@ -289,7 +343,12 @@ def _inspect_in_uia_thread(
         total_text_len = 0
         el_counter = 0
 
-        # Breadth-first / bounded-depth traversal
+        # Breadth-first / bounded-depth traversal (deeper for Electron/Chromium)
+        depth_limit = (
+            limits.electron_max_tree_depth
+            if process_name in _ELECTRON_CHROMIUM_PROCESSES
+            else limits.max_tree_depth
+        )
         queue: list[tuple[auto.Control, int]] = [(window, 0)]
         visited = 0
 
@@ -302,7 +361,7 @@ def _inspect_in_uia_thread(
             is_pwd = _is_password_control(node)
             is_enabled = bool(getattr(node, "IsEnabled", True))
 
-            val = _read_control_value(node, is_password=is_pwd)
+            val = _read_control_value(node, is_password=is_pwd, max_chars=limits.max_text_chars)
             toggle_state = _read_toggle_state(node) if ctrl_type == "CheckBoxControl" else None
 
             # Capture browser address bar URL hint without treating it as instructions
@@ -342,7 +401,7 @@ def _inspect_in_uia_thread(
                     text_blocks.append(clipped)
                     total_text_len += len(clipped)
 
-            if depth < limits.max_tree_depth:
+            if depth < depth_limit:
                 try:
                     for child in node.GetChildren():
                         queue.append((child, depth + 1))
