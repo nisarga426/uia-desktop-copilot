@@ -195,3 +195,57 @@ def test_preflight_popup_and_tray_queue(qapp: QApplication, tmp_path: Path) -> N
 
     onboard = OnboardingDialog()
     assert onboard.provider_combo.count() == 2
+
+
+def test_overlay_live_progress_stop_button_and_worker_error_cleanup(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import time
+    from core.safety import GLOBAL_KILL_SWITCH
+
+    GLOBAL_KILL_SWITCH.reset()
+    storage = DatabaseStorage(tmp_path / "busy.db")
+    overlay = CopilotOverlay(storage=storage)
+    ctx = WindowContext(
+        hwnd=202,
+        process_name="notepad.exe",
+        window_title="demo.txt - Notepad",
+        routing=RoutingDecision(tier=PrivacyTier.TIER_3_GENERAL, allow_read=True, allow_cloud=True),
+        text_blocks=["Hello world"],
+    )
+    overlay._on_context_ready(ctx)
+
+    started = threading.Event()
+
+    def slow_or_aborted_generate(**_kwargs):
+        started.set()
+        for _ in range(30):
+            if GLOBAL_KILL_SWITCH.is_aborted():
+                raise RuntimeError("Aborted by user Stop / Kill Switch.")
+            time.sleep(0.05)
+        raise RuntimeError("Timed out")
+
+    monkeypatch.setattr(overlay.llm_client, "generate", slow_or_aborted_generate)
+    overlay.prompt_input.setText("Summarize this")
+    overlay.run_ask_or_action_async()
+
+    # Immediate live progress & disabled buttons
+    assert overlay.ask_btn.isEnabled() is False
+    assert overlay.stop_btn.isEnabled() is True
+    assert "Running via" in overlay.output_viewer.toPlainText()
+
+    assert started.wait(timeout=2.0)
+    overlay.stop_btn.click()
+    assert GLOBAL_KILL_SWITCH.is_aborted() is True
+
+    deadline = time.time() + 3.0
+    while not overlay.ask_btn.isEnabled() and time.time() < deadline:
+        qapp.processEvents()
+        time.sleep(0.05)
+
+    # finally re-enabled controls & error surfaced in output_viewer
+    assert overlay.ask_btn.isEnabled() is True
+    assert overlay.stop_btn.isEnabled() is False
+    assert "Aborted" in overlay.output_viewer.toPlainText()
+    GLOBAL_KILL_SWITCH.reset()

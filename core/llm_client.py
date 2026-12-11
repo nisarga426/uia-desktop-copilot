@@ -19,7 +19,12 @@ from core.local_discovery import (
     validate_loopback_url,
 )
 from core.privacy_router import PrivacyTier, RoutingDecision
-from core.safety import get_safe_logger, redact_for_cloud, wrap_untrusted_context
+from core.safety import (
+    GLOBAL_KILL_SWITCH,
+    get_safe_logger,
+    redact_for_cloud,
+    wrap_untrusted_context,
+)
 
 _KEYRING_SERVICE = "windows-ai-copilot"
 _LOGGER = get_safe_logger("copilot.llm")
@@ -116,11 +121,14 @@ class HybridLLMClient:
         headers: dict[str, str] | None = None,
         json_payload: dict[str, object],
         verify: bool = True,
+        max_attempts: int = 2,
     ) -> httpx.Response:
-        """POST JSON with 1 automatic retry on ReadTimeout or ConnectTimeout."""
+        """POST JSON with configurable timeout retry and KillSwitch check."""
         timeout = self._build_timeout()
         last_exc: Exception | None = None
-        for attempt in range(2):
+        for attempt in range(max_attempts):
+            if GLOBAL_KILL_SWITCH.is_aborted():
+                raise LLMClientError("Request aborted by user Stop / Kill Switch.")
             try:
                 with httpx.Client(verify=verify, timeout=timeout) as client:
                     resp = client.post(url, headers=headers, json=json_payload)
@@ -128,11 +136,35 @@ class HybridLLMClient:
                     return resp
             except (httpx.ReadTimeout, httpx.ConnectTimeout) as exc:
                 last_exc = exc
-                if attempt == 0:
+                if attempt + 1 < max_attempts:
                     _LOGGER.warning("HTTP timeout on %s; retrying once.", urlparse(url).netloc)
                     continue
                 raise LLMTimeoutError(f"Request timed out ({type(exc).__name__})") from exc
         raise LLMTimeoutError(f"Request timed out ({type(last_exc).__name__})")
+
+    def describe_target_backend(self, routing: RoutingDecision) -> str:
+        """Return a human-readable label for the backend that will handle `routing`."""
+        if routing.tier == PrivacyTier.TIER_1_BLOCKED:
+            return "Blocked (Tier 1)"
+        sel = (self.backend_selection or "auto").strip()
+        if sel.startswith("local:"):
+            return f"Local ({sel.split(':', 1)[1]})"
+        if sel.startswith("chatbot:"):
+            return f"Chatbot Bridge ({sel.split(':', 1)[1]})"
+        if sel in {"gemini", "groq"}:
+            model = self.config.gemini_model if sel == "gemini" else self.config.groq_model
+            return f"Cloud: {model}"
+        if routing.tier == PrivacyTier.TIER_2_PRIVATE:
+            return f"Local Private ({self.config.ollama_model})"
+        if self.cloud_provider_override:
+            prov = self.cloud_provider_override
+            model = self.config.gemini_model if prov == "gemini" else self.config.groq_model
+            return f"Cloud: {model}"
+        if get_api_key("gemini") or get_api_key("groq"):
+            prov = os.getenv("CLOUD_LLM_PROVIDER", self.config.cloud_provider).strip().lower()
+            model = self.config.gemini_model if prov == "gemini" else self.config.groq_model
+            return f"Auto (Cloud: {model} → Local/Chatbot)"
+        return "Auto (Local AI → Chatbot Bridge)"
 
     def _resolve_selected_local(self) -> tuple[LocalRuntime, str] | None:
         """Resolve an explicitly selected `local:<runtime>:<model>` backend."""
@@ -239,7 +271,7 @@ class HybridLLMClient:
 
         # Auto or explicit Cloud API ("gemini" / "groq")
         has_cloud_key = bool(get_api_key("gemini") or get_api_key("groq"))
-        if sel in {"gemini", "groq"} or self.cloud_provider_override or has_cloud_key:
+        if sel in {"gemini", "groq"} or self.cloud_provider_override:
             safe_ctx = redact_for_cloud(untrusted_context) if untrusted_context else ""
             safe_user = redact_for_cloud(user_prompt)
             wrapped = wrap_untrusted_context(safe_ctx) if safe_ctx else ""
@@ -252,20 +284,54 @@ class HybridLLMClient:
                 json_mode=json_mode,
             )
 
-        # Zero-Key Auto Fallback for Tier 3: use discovered local AI, else open desktop chatbot
-        any_local = self._find_any_online_local()
-        if any_local is not None:
-            rt, model = any_local
-            wrapped = wrap_untrusted_context(untrusted_context) if untrusted_context else ""
-            full_user = f"{user_prompt}\n\n{wrapped}".strip()
-            return self._call_local_runtime(rt, model, system_prompt, full_user, json_mode)
+        errors: list[str] = []
+        if has_cloud_key:
+            prov = os.getenv("CLOUD_LLM_PROVIDER", self.config.cloud_provider).strip().lower()
+            _LOGGER.info("Auto selected backend: Cloud (%s)", prov)
+            try:
+                safe_ctx = redact_for_cloud(untrusted_context) if untrusted_context else ""
+                safe_user = redact_for_cloud(user_prompt)
+                wrapped = wrap_untrusted_context(safe_ctx) if safe_ctx else ""
+                full_user = f"{safe_user}\n\n{wrapped}".strip()
+                return self._call_cloud(
+                    system_prompt,
+                    full_user,
+                    tier=PrivacyTier.TIER_3_GENERAL,
+                    redacted=True,
+                    json_mode=json_mode,
+                )
+            except LLMClientError as exc:
+                if GLOBAL_KILL_SWITCH.is_aborted():
+                    raise
+                errors.append(f"Cloud: {exc}")
+                _LOGGER.warning("Auto Cloud backend failed (%s); checking Local/Chatbot.", exc)
 
-        chatbots = discover_open_chatbots()
-        if chatbots:
-            return self._call_desktop_chatbot(
-                chatbots[0].key, routing, system_prompt, user_prompt, untrusted_context
-            )
+        # Zero-Key / Fallback for Tier 3: try discovered local AI, then open desktop chatbot
+        if not GLOBAL_KILL_SWITCH.is_aborted():
+            any_local = self._find_any_online_local()
+            if any_local is not None:
+                rt, model = any_local
+                _LOGGER.info("Auto selected backend: %s (%s)", rt.display_name, model)
+                try:
+                    wrapped = wrap_untrusted_context(untrusted_context) if untrusted_context else ""
+                    full_user = f"{user_prompt}\n\n{wrapped}".strip()
+                    return self._call_local_runtime(rt, model, system_prompt, full_user, json_mode)
+                except LLMClientError as exc:
+                    if GLOBAL_KILL_SWITCH.is_aborted():
+                        raise
+                    errors.append(f"{rt.display_name}: {exc}")
+                    _LOGGER.warning("Auto Local backend failed (%s); checking Chatbot.", exc)
 
+        if not GLOBAL_KILL_SWITCH.is_aborted():
+            chatbots = discover_open_chatbots()
+            if chatbots:
+                _LOGGER.info("Auto selected backend: Chatbot Bridge (%s)", chatbots[0].display_name)
+                return self._call_desktop_chatbot(
+                    chatbots[0].key, routing, system_prompt, user_prompt, untrusted_context
+                )
+
+        if errors:
+            raise LLMClientError(" ; ".join(errors))
         raise LLMClientError(
             "No Cloud API key, local AI runtime (Ollama/LM Studio/Jan/GPT4All), "
             "or open desktop chatbot found."
@@ -336,6 +402,8 @@ class HybridLLMClient:
             prompt=combined_prompt,
             routing=routing,
             untrusted_context=untrusted_context,
+            kill_switch=GLOBAL_KILL_SWITCH,
+            timeout_s=self.config.read_timeout_seconds,
         )
         return LLMResponse(
             content=answer,

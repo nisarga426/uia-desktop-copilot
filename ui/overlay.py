@@ -7,6 +7,7 @@ import ctypes.wintypes
 import json
 import os
 import threading
+import traceback
 from pathlib import Path
 from typing import Callable
 
@@ -36,10 +37,18 @@ from core.doc_extractor import DocumentContent, extract_document_from_context
 from core.llm_client import BlockedContextError, HybridLLMClient, OllamaOfflineError
 from core.local_discovery import discover_local_runtimes
 from core.privacy_router import PrivacyTier, RoutingDecision, classify_context
-from core.safety import ValidatedActionPlan, redact_for_cloud, wrap_untrusted_context
+from core.safety import (
+    GLOBAL_KILL_SWITCH,
+    ValidatedActionPlan,
+    get_safe_logger,
+    redact_for_cloud,
+    wrap_untrusted_context,
+)
 from core.summarizer import summarize_document
 from core.uia_reader import WindowContext, read_window_context
 from db.storage import DatabaseStorage
+
+_LOGGER = get_safe_logger("copilot.ui")
 
 
 class _OverlayWorkerSignals(QObject):
@@ -52,6 +61,7 @@ class _OverlayWorkerSignals(QObject):
     action_plan_ready = pyqtSignal(object)  # ValidatedActionPlan
     action_executed = pyqtSignal(str)
     task_failed = pyqtSignal(str)
+    request_finished = pyqtSignal()
     backends_discovered = pyqtSignal(object, object)  # runtimes, chatbots
 
 
@@ -307,8 +317,17 @@ class CopilotOverlay(QWidget):
         self.prompt_input.returnPressed.connect(lambda: self.run_ask_or_action_async(False))
         self.ask_btn = QPushButton("Ask / Plan Action")
         self.ask_btn.clicked.connect(lambda: self.run_ask_or_action_async(False))
+        self.stop_btn = QPushButton("Stop")
+        self.stop_btn.setStyleSheet(
+            "QPushButton { background-color: #cf222e; color: white; font-weight: bold; }"
+        )
+        self.stop_btn.setToolTip("Abort the active request (KillSwitch)")
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.setVisible(False)
+        self.stop_btn.clicked.connect(self._stop_active_request)
         prompt_row.addWidget(self.prompt_input, stretch=1)
         prompt_row.addWidget(self.ask_btn)
+        prompt_row.addWidget(self.stop_btn)
         root.addLayout(prompt_row)
 
         # Markdown Output Viewer
@@ -360,7 +379,30 @@ class CopilotOverlay(QWidget):
         self.signals.action_plan_ready.connect(self._on_action_plan_ready)
         self.signals.action_executed.connect(self._on_action_executed)
         self.signals.task_failed.connect(self._on_task_failed)
+        self.signals.request_finished.connect(self._on_request_finished)
         self.signals.backends_discovered.connect(self._populate_backends)
+
+    def _set_busy(self, busy: bool, backend_label: str = "") -> None:
+        """Toggle busy controls and show immediate live progress in output & status."""
+        self.ask_btn.setEnabled(not busy)
+        self.summarize_btn.setEnabled(not busy)
+        self.refresh_ctx_btn.setEnabled(not busy)
+        self.stop_btn.setEnabled(busy)
+        self.stop_btn.setVisible(busy)
+        if busy:
+            GLOBAL_KILL_SWITCH.reset()
+            label = backend_label or self.backend_combo.currentText()
+            self.output_viewer.setMarkdown(f"⏳ Running via **{label}**...")
+            self.status_label.setText(f"Running via {label}...")
+
+    def _stop_active_request(self) -> None:
+        """Trigger KillSwitch immediately to abort a slow or stalled backend."""
+        GLOBAL_KILL_SWITCH.trigger()
+        self.stop_btn.setEnabled(False)
+        self.status_label.setText("⛔ Stopping request...")
+
+    def _on_request_finished(self) -> None:
+        self._set_busy(False)
 
     def reload_templates(self) -> None:
         """Load saved SQLite summary templates into the preset selector."""
@@ -486,8 +528,11 @@ class CopilotOverlay(QWidget):
                     manual_private=manual_priv,
                 )
                 self.signals.context_ready.emit(ctx)
-            except Exception as exc:
-                self.signals.context_error.emit(str(exc))
+            except BaseException as exc:
+                _LOGGER.error("UIA context worker error:\n%s", traceback.format_exc())
+                self.signals.context_error.emit(f"{type(exc).__name__}: {exc}")
+            finally:
+                self.signals.request_finished.emit()
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -559,7 +604,8 @@ class CopilotOverlay(QWidget):
             custom_instr = self.prompt_input.text().strip()
 
         doc = self.current_document
-        self.status_label.setText("Summarizing...")
+        backend_label = self.llm_client.describe_target_backend(routing)
+        self._set_busy(True, backend_label)
 
         def worker() -> None:
             try:
@@ -576,8 +622,11 @@ class CopilotOverlay(QWidget):
                 self.signals.ollama_offline.emit(
                     str(exc), lambda: self.run_summary_async(explicit_redacted_cloud=True)
                 )
-            except (BlockedContextError, Exception) as exc:
-                self.signals.task_failed.emit(str(exc))
+            except BaseException as exc:
+                _LOGGER.error("Summary worker error:\n%s", traceback.format_exc())
+                self.signals.task_failed.emit(f"{type(exc).__name__}: {exc}")
+            finally:
+                self.signals.request_finished.emit()
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -587,6 +636,9 @@ class CopilotOverlay(QWidget):
         if not question:
             return
         if not self.current_context:
+            self.output_viewer.setMarkdown(
+                "ℹ️ Click **Read Active Window** (or **Ask Copilot**) first to load context."
+            )
             self.status_label.setText("Read an active window first.")
             return
 
@@ -597,7 +649,8 @@ class CopilotOverlay(QWidget):
             kw in question.lower()
             for kw in ("click", "fill", "type", "toggle", "check", "press", "set ", "fix ")
         )
-        self.status_label.setText("Thinking...")
+        backend_label = self.llm_client.describe_target_backend(routing)
+        self._set_busy(True, backend_label)
 
         def worker() -> None:
             try:
@@ -652,8 +705,11 @@ class CopilotOverlay(QWidget):
                 self.signals.ollama_offline.emit(
                     str(exc), lambda: self.run_ask_or_action_async(explicit_redacted_cloud=True)
                 )
-            except Exception as exc:
-                self.signals.task_failed.emit(str(exc))
+            except BaseException as exc:
+                _LOGGER.error("Ask/action worker error:\n%s", traceback.format_exc())
+                self.signals.task_failed.emit(f"{type(exc).__name__}: {exc}")
+            finally:
+                self.signals.request_finished.emit()
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -703,8 +759,11 @@ class CopilotOverlay(QWidget):
                     )
                 else:
                     self.signals.task_failed.emit(res.error or "Action execution failed.")
-            except Exception as exc:
-                self.signals.task_failed.emit(str(exc))
+            except BaseException as exc:
+                _LOGGER.error("Action execution worker error:\n%s", traceback.format_exc())
+                self.signals.task_failed.emit(f"{type(exc).__name__}: {exc}")
+            finally:
+                self.signals.request_finished.emit()
 
         threading.Thread(target=worker, daemon=True).start()
 
