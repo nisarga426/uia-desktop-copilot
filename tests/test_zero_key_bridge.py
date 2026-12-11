@@ -25,14 +25,6 @@ from tests.test_uia_reader import _find_hwnd_by_title
 from ui.overlay import CopilotOverlay
 
 
-@pytest.fixture(scope="module")
-def qapp() -> QApplication:
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication([])
-    return app  # type: ignore[return-value]
-
-
 def test_loopback_discovery_and_local_openai_routing(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError):
         validate_loopback_url("https://api.openai.com/v1")
@@ -180,7 +172,9 @@ def test_overlay_autorun_safe_vs_high_risk(
         text_blocks=["Settings panel"],
     )
     overlay._on_context_ready(ctx)
-    overlay.auto_run_safe_checkbox.setChecked(True)
+
+    proposed_plans: list[str] = []
+    overlay.bridge.actionPlanProposed.connect(proposed_plans.append)
 
     # 1. Low-risk action auto-executes without confirmation panel
     monkeypatch.setattr(
@@ -203,8 +197,7 @@ def test_overlay_autorun_safe_vs_high_risk(
         ),
     )
 
-    overlay.prompt_input.setText("Toggle auto save")
-    overlay.run_ask_or_action_async()
+    overlay.bridge.ask_or_plan("Toggle auto save", True)
 
     deadline = time.time() + 3.0
     while not executed_calls and time.time() < deadline:
@@ -212,9 +205,9 @@ def test_overlay_autorun_safe_vs_high_risk(
         time.sleep(0.05)
 
     assert executed_calls == [True]
-    assert overlay.action_frame.isVisible() is False
+    assert proposed_plans == []
 
-    # 2. High-risk action MUST pause and show [Run] / [Cancel] confirmation even when Auto-run is checked
+    # 2. High-risk action MUST pause and emit actionPlanProposed even when Auto-run is checked
     monkeypatch.setattr(
         overlay.llm_client,
         "generate",
@@ -225,8 +218,7 @@ def test_overlay_autorun_safe_vs_high_risk(
             tier_used=PrivacyTier.TIER_3_GENERAL,
         ),
     )
-    overlay.prompt_input.setText("Click submit order")
-    overlay.run_ask_or_action_async()
+    overlay.bridge.ask_or_plan("Click submit order", True)
 
     deadline = time.time() + 3.0
     while overlay.pending_plan is None and time.time() < deadline:
@@ -235,4 +227,7 @@ def test_overlay_autorun_safe_vs_high_risk(
 
     assert overlay.pending_plan is not None
     assert overlay.pending_plan.is_high_risk is True
-    assert overlay.action_frame.isHidden() is False
+    assert len(proposed_plans) == 1
+    overlay.dispose()
+    overlay.close()
+    qapp.processEvents()

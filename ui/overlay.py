@@ -1,4 +1,4 @@
-"""PyQt6 floating Ask button and Copilot Overlay with non-blocking worker threads."""
+"""PyQt6-WebEngine right-edge side drawer overlay with QWebChannel CopilotBridge."""
 
 from __future__ import annotations
 
@@ -6,35 +6,33 @@ import ctypes
 import ctypes.wintypes
 import json
 import os
+import sys
 import threading
 import traceback
 from pathlib import Path
 from typing import Callable
 
-from PyQt6.QtCore import QEvent, QObject, QPoint, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QPoint, Qt, QUrl, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QGuiApplication
+from PyQt6.QtWebChannel import QWebChannel
+from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
+from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWidgets import (
     QApplication,
-    QCheckBox,
-    QComboBox,
     QFileDialog,
-    QFrame,
     QHBoxLayout,
     QInputDialog,
-    QLabel,
-    QLineEdit,
     QMessageBox,
     QPushButton,
-    QTextBrowser,
-    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
+from config.settings import BASE_DIR
 from core.action_engine import execute_action_plan, preview_action_plan
 from core.chatbot_bridge import discover_open_chatbots
 from core.doc_extractor import DocumentContent, extract_document_from_context
-from core.llm_client import BlockedContextError, HybridLLMClient, OllamaOfflineError
+from core.llm_client import HybridLLMClient, OllamaOfflineError
 from core.local_discovery import discover_local_runtimes
 from core.privacy_router import PrivacyTier, RoutingDecision, classify_context
 from core.safety import (
@@ -49,6 +47,16 @@ from core.uia_reader import WindowContext, read_window_context
 from db.storage import DatabaseStorage
 
 _LOGGER = get_safe_logger("copilot.ui")
+
+
+def _resolve_web_index_path() -> Path:
+    """Resolve ui/web/index.html for both source and frozen PyInstaller builds."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidate = Path(meipass) / "ui" / "web" / "index.html"
+        if candidate.is_file():
+            return candidate
+    return BASE_DIR / "ui" / "web" / "index.html"
 
 
 class _OverlayWorkerSignals(QObject):
@@ -66,7 +74,7 @@ class _OverlayWorkerSignals(QObject):
 
 
 class FloatingAskButton(QWidget):
-    """Small, draggable, always-on-top floating trigger button."""
+    """Slim, draggable, always-on-top right-edge tab that never steals focus."""
 
     ask_clicked = pyqtSignal()
     _DRAG_THRESHOLD_PX = 6
@@ -92,15 +100,37 @@ class FloatingAskButton(QWidget):
         self.button = QPushButton("Ask Copilot")
         self.button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.button.setStyleSheet(
-            "QPushButton { background-color: #1f6feb; color: white; border-radius: 16px; "
-            "padding: 8px 14px; font-weight: bold; font-size: 12px; }"
-            "QPushButton:hover { background-color: #388bfd; }"
+            "QPushButton { background-color: #6366f1; color: white; border-radius: 16px; "
+            "padding: 8px 14px; font-weight: bold; font-size: 12px; border: 1px solid rgba(255,255,255,0.2); }"
+            "QPushButton:hover { background-color: #4f46e5; }"
         )
         self.button.clicked.connect(self.ask_clicked.emit)
         self.button.installEventFilter(self)
         layout.addWidget(self.button)
         self.adjustSize()
-        self._dock_bottom_right()
+        self._dock_right_edge()
+
+    def _dock_right_edge(self, right_margin: int = 12, bottom_margin: int = 72) -> None:
+        """Dock the floating pill cleanly on the right edge of the primary screen."""
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            x = geo.right() - self.width() - right_margin
+            y = geo.bottom() - self.height() - bottom_margin
+            self.move(max(geo.left(), x), max(geo.top(), y))
+
+    def _clamp_to_screen(self, pos: QPoint) -> QPoint:
+        """Clamp target widget position within the primary screen's available geometry."""
+        screen = QGuiApplication.primaryScreen()
+        if screen is None:
+            return pos
+        geo = screen.availableGeometry()
+        max_x = max(geo.left(), geo.right() - self.width())
+        max_y = max(geo.top(), geo.bottom() - self.height())
+        return QPoint(
+            max(geo.left(), min(pos.x(), max_x)),
+            max(geo.top(), min(pos.y(), max_y)),
+        )
 
     def _capture_foreground_hwnd(self) -> None:
         """Cache the active non-self, non-taskbar foreground HWND before focus changes."""
@@ -124,28 +154,6 @@ class FloatingAskButton(QWidget):
     def enterEvent(self, event) -> None:  # type: ignore[override]
         self._capture_foreground_hwnd()
         super().enterEvent(event)
-
-    def _dock_bottom_right(self, margin: int = 24) -> None:
-        """Position the floating button in the bottom-right corner of the primary screen."""
-        screen = QGuiApplication.primaryScreen()
-        if screen is not None:
-            geo = screen.availableGeometry()
-            x = geo.right() - self.width() - margin
-            y = geo.bottom() - self.height() - margin
-            self.move(max(geo.left(), x), max(geo.top(), y))
-
-    def _clamp_to_screen(self, pos: QPoint) -> QPoint:
-        """Clamp target widget position within the primary screen's available geometry."""
-        screen = QGuiApplication.primaryScreen()
-        if screen is None:
-            return pos
-        geo = screen.availableGeometry()
-        max_x = max(geo.left(), geo.right() - self.width())
-        max_y = max(geo.top(), geo.bottom() - self.height())
-        return QPoint(
-            max(geo.left(), min(pos.x(), max_x)),
-            max(geo.top(), min(pos.y(), max_y)),
-        )
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # type: ignore[override]
         """Enable dragging directly on the child QPushButton with a 6px threshold."""
@@ -178,6 +186,7 @@ class FloatingAskButton(QWidget):
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
         if event.button() == Qt.MouseButton.LeftButton:
+            self._capture_foreground_hwnd()
             self._press_global_pos = event.globalPosition().toPoint()
             self._drag_pos = self._press_global_pos - self.frameGeometry().topLeft()
             self._did_drag = False
@@ -204,8 +213,102 @@ class FloatingAskButton(QWidget):
         super().mouseReleaseEvent(event)
 
 
+class CopilotBridge(QObject):
+    """QWebChannel bridge exposing Python backend operations to the local HTML/JS UI."""
+
+    privacyUpdated = pyqtSignal(str, str)
+    targetUpdated = pyqtSignal(str, str, str)
+    statusUpdated = pyqtSignal(str)
+    busyChanged = pyqtSignal(bool, str)
+    responseReceived = pyqtSignal(str, str)
+    errorReceived = pyqtSignal(str)
+    backendsUpdated = pyqtSignal(str, str)
+    templatesUpdated = pyqtSignal(str)
+    actionPlanProposed = pyqtSignal(str)
+    actionCleared = pyqtSignal()
+    payloadPreviewReady = pyqtSignal(str, str)
+    privateModeSynced = pyqtSignal(bool)
+
+    def __init__(self, overlay: CopilotOverlay) -> None:
+        super().__init__(overlay)
+        self.overlay = overlay
+
+    @pyqtSlot()
+    def sync_initial_state(self) -> None:
+        """Push current privacy badge, backends, and templates after WebView load."""
+        self.overlay.push_all_state_to_web()
+
+    @pyqtSlot(str, bool)
+    def ask_or_plan(self, prompt: str, auto_run_safe: bool) -> None:
+        self.overlay.auto_run_safe = bool(auto_run_safe)
+        self.overlay.run_ask_or_action_async(prompt_override=prompt)
+
+    @pyqtSlot(str, str)
+    def summarize(self, preset: str, custom_instr: str) -> None:
+        self.overlay.run_summary_async(preset_override=preset, custom_override=custom_instr)
+
+    @pyqtSlot()
+    def run_action(self) -> None:
+        self.overlay._confirm_and_run_action()
+
+    @pyqtSlot()
+    def cancel_action(self) -> None:
+        self.overlay._cancel_action_preview()
+
+    @pyqtSlot()
+    def stop_request(self) -> None:
+        self.overlay._stop_active_request()
+
+    @pyqtSlot()
+    def refresh_backends(self) -> None:
+        self.overlay.refresh_backends_async()
+
+    @pyqtSlot(str)
+    def set_backend(self, value: str) -> None:
+        self.overlay.set_backend(value)
+
+    @pyqtSlot(bool)
+    def set_private_mode(self, enabled: bool) -> None:
+        self.overlay.set_private_mode(bool(enabled))
+
+    @pyqtSlot()
+    def preview_payload(self) -> None:
+        self.overlay._emit_payload_preview()
+
+    @pyqtSlot()
+    def read_active_window(self) -> None:
+        self.overlay.capture_active_window_async()
+
+    @pyqtSlot(str)
+    def copy_text(self, text: str) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(text)
+            self.statusUpdated.emit("Copied Markdown to clipboard")
+
+    @pyqtSlot(str)
+    def export_markdown(self, text: str) -> None:
+        self.overlay._export_markdown_text(text)
+
+    @pyqtSlot(str)
+    def save_template(self, instruction: str) -> None:
+        self.overlay._save_custom_template_text(instruction)
+
+    @pyqtSlot()
+    def minimize(self) -> None:
+        self.overlay.hide()
+
+    @pyqtSlot()
+    def close(self) -> None:
+        self.overlay.hide()
+
+    @pyqtSlot(int, int)
+    def drag_by(self, dx: int, dy: int) -> None:
+        self.overlay.move(self.overlay.x() + dx, self.overlay.y() + dy)
+
+
 class CopilotOverlay(QWidget):
-    """Main Zero-Screenshot Copilot overlay with live privacy badge and action preview."""
+    """Docked right-edge glassmorphic side drawer hosted on QWebEngineView + QWebChannel."""
 
     def __init__(
         self,
@@ -216,160 +319,80 @@ class CopilotOverlay(QWidget):
         self.storage = storage
         self.llm_client = llm_client or HybridLLMClient()
         self.signals = _OverlayWorkerSignals()
+        self.bridge = CopilotBridge(self)
 
         self.current_context: WindowContext | None = None
         self.current_document: DocumentContent | None = None
         self.pending_plan: ValidatedActionPlan | None = None
+        self.private_mode: bool = False
+        self.auto_run_safe: bool = False
+        self.is_busy: bool = False
+        self.last_markdown: str = ""
+        self.last_error: str = ""
+        self.status_text: str = "Ready"
+        self._backend_items: list[dict[str, str]] = [
+            {"value": "auto", "label": "Auto (Zero-Key / Cloud)"},
+            {"value": "gemini", "label": "☁️ Cloud: Gemini"},
+            {"value": "groq", "label": "☁️ Cloud: Groq"},
+        ]
 
         self.setWindowTitle("Zero-Screenshot Windows AI Copilot")
         self.setWindowFlags(
-            Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowCloseButtonHint
+            Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
         )
-        self.resize(560, 640)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
-        self._build_ui()
+        self._dock_right_edge()
+        self._build_webview()
         self._connect_signals()
-        self.reload_templates()
 
-    def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
-        root.setSpacing(8)
+    def _dock_right_edge(self, width: int = 420, margin: int = 12) -> None:
+        """Position drawer along the right edge of the primary screen."""
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            drawer_h = max(480, geo.height() - (margin * 2))
+            self.resize(width, drawer_h)
+            x = max(geo.left(), geo.right() - width - margin)
+            y = geo.top() + margin
+            self.move(x, y)
+        else:
+            self.resize(width, 720)
 
-        # Top header: routing badge + Private Mode toggle + Payload Preview
-        header = QHBoxLayout()
-        self.badge_label = QLabel("☁️ Cloud (General)")
-        self.badge_label.setStyleSheet(
-            "padding: 4px 10px; border-radius: 10px; font-weight: bold; "
-            "background-color: #e6f4ea; color: #137333;"
-        )
-        self.private_toggle = QCheckBox("🔒 Private Mode")
-        self.private_toggle.stateChanged.connect(self._on_private_toggle_changed)
+    def _build_webview(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
 
-        self.auto_run_safe_checkbox = QCheckBox("Auto-run safe actions")
-        self.auto_run_safe_checkbox.setToolTip(
-            "Automatically execute low-risk validated actions without extra confirmation; "
-            "high-risk actions still require manual confirmation."
-        )
+        self.web_view = QWebEngineView(self)
+        self.web_view.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._web_page = QWebEnginePage(QWebEngineProfile.defaultProfile(), self.web_view)
+        self.web_view.setPage(self._web_page)
+        self._web_page.setBackgroundColor(Qt.GlobalColor.transparent)
 
-        self.backend_combo = QComboBox()
-        self.provider_combo = self.backend_combo  # Backward-compatible alias
-        self.backend_combo.setToolTip("Select Local AI, Desktop Chatbot, or Cloud API backend")
-        self.backend_combo.currentIndexChanged.connect(self._on_backend_changed)
+        settings = self.web_view.settings()
+        settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, False)
+        settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
 
-        self.refresh_backends_btn = QPushButton("↻")
-        self.refresh_backends_btn.setToolTip("Refresh discovered Local AIs & Desktop Chatbots")
-        self.refresh_backends_btn.setFixedWidth(28)
-        self.refresh_backends_btn.clicked.connect(self.refresh_backends)
+        self.channel = QWebChannel(self._web_page)
+        self.channel.registerObject("copilotBridge", self.bridge)
+        self._web_page.setWebChannel(self.channel)
 
-        self.preview_payload_btn = QPushButton("Preview Payload")
-        self.preview_payload_btn.clicked.connect(self._show_payload_preview)
+        index_path = _resolve_web_index_path()
+        self.web_view.setUrl(QUrl.fromLocalFile(str(index_path)))
+        layout.addWidget(self.web_view)
 
-        self.refresh_ctx_btn = QPushButton("Read Active Window")
-        self.refresh_ctx_btn.clicked.connect(lambda: self.capture_active_window_async())
+    def dispose(self) -> None:
+        """Release QWebChannel and QWebEnginePage cleanly on shutdown/test teardown."""
+        try:
+            self.web_view.stop()
+            self._web_page.setWebChannel(None)
+            self.channel.deregisterObject(self.bridge)
+        except Exception:
+            pass
 
-        self.minimize_btn = QPushButton("—")
-        self.minimize_btn.setToolTip("Minimize to floating button & tray")
-        self.minimize_btn.setFixedWidth(28)
-        self.minimize_btn.clicked.connect(self.hide)
-
-        header.addWidget(self.badge_label)
-        header.addWidget(self.private_toggle)
-        header.addWidget(self.auto_run_safe_checkbox)
-        header.addWidget(self.backend_combo)
-        header.addWidget(self.refresh_backends_btn)
-        header.addStretch()
-        header.addWidget(self.preview_payload_btn)
-        header.addWidget(self.refresh_ctx_btn)
-        header.addWidget(self.minimize_btn)
-        root.addLayout(header)
-        self.refresh_backends(scan_live=False)
-
-        # Target window info bar
-        self.target_label = QLabel("Target: (No window read yet)")
-        self.target_label.setStyleSheet("color: #444; font-size: 12px;")
-        self.target_label.setWordWrap(True)
-        root.addWidget(self.target_label)
-
-        # Summary Preset Selector + Custom Instruction
-        preset_row = QHBoxLayout()
-        preset_row.addWidget(QLabel("Summary Mode:"))
-        self.preset_combo = QComboBox()
-        self.preset_combo.addItem("Simplify (ELI5)", "eli5")
-        self.preset_combo.addItem("7-Step Research Paper Review", "research_7_step")
-        self.preset_combo.addItem("Action Items & Deadlines", "action_items")
-        self.preset_combo.addItem("Custom Prompt", "custom")
-        preset_row.addWidget(self.preset_combo, stretch=1)
-
-        self.save_tpl_btn = QPushButton("Save Template")
-        self.save_tpl_btn.clicked.connect(self._save_custom_template)
-        self.summarize_btn = QPushButton("Summarize")
-        self.summarize_btn.clicked.connect(lambda: self.run_summary_async(False))
-        preset_row.addWidget(self.save_tpl_btn)
-        preset_row.addWidget(self.summarize_btn)
-        root.addLayout(preset_row)
-
-        # Prompt / Q&A / Action input
-        prompt_row = QHBoxLayout()
-        self.prompt_input = QLineEdit()
-        self.prompt_input.setPlaceholderText(
-            "Ask a question, enter a custom summary format, or describe a UI action..."
-        )
-        self.prompt_input.returnPressed.connect(lambda: self.run_ask_or_action_async(False))
-        self.ask_btn = QPushButton("Ask / Plan Action")
-        self.ask_btn.clicked.connect(lambda: self.run_ask_or_action_async(False))
-        self.stop_btn = QPushButton("Stop")
-        self.stop_btn.setStyleSheet(
-            "QPushButton { background-color: #cf222e; color: white; font-weight: bold; }"
-        )
-        self.stop_btn.setToolTip("Abort the active request (KillSwitch)")
-        self.stop_btn.setEnabled(False)
-        self.stop_btn.setVisible(False)
-        self.stop_btn.clicked.connect(self._stop_active_request)
-        prompt_row.addWidget(self.prompt_input, stretch=1)
-        prompt_row.addWidget(self.ask_btn)
-        prompt_row.addWidget(self.stop_btn)
-        root.addLayout(prompt_row)
-
-        # Markdown Output Viewer
-        self.output_viewer = QTextBrowser()
-        self.output_viewer.setOpenExternalLinks(True)
-        self.output_viewer.setPlaceholderText("Summary or Q&A output will appear here...")
-        root.addWidget(self.output_viewer, stretch=1)
-
-        # Action Preview Panel (hidden until an action plan is proposed)
-        self.action_frame = QFrame()
-        self.action_frame.setFrameShape(QFrame.Shape.StyledPanel)
-        self.action_frame.setVisible(False)
-        action_layout = QVBoxLayout(self.action_frame)
-        self.action_preview_text = QTextEdit()
-        self.action_preview_text.setReadOnly(True)
-        self.action_preview_text.setMaximumHeight(110)
-        action_btns = QHBoxLayout()
-        self.run_action_btn = QPushButton("Run")
-        self.run_action_btn.setStyleSheet("background-color: #1a7f37; color: white; font-weight: bold;")
-        self.run_action_btn.clicked.connect(self._confirm_and_run_action)
-        self.cancel_action_btn = QPushButton("Cancel")
-        self.cancel_action_btn.clicked.connect(self._cancel_action_preview)
-        action_btns.addWidget(QLabel("Proposed UIA Actions:"))
-        action_btns.addStretch()
-        action_btns.addWidget(self.run_action_btn)
-        action_btns.addWidget(self.cancel_action_btn)
-        action_layout.addLayout(action_btns)
-        action_layout.addWidget(self.action_preview_text)
-        root.addWidget(self.action_frame)
-
-        # Bottom bar: Copy, Export, Status
-        bottom = QHBoxLayout()
-        self.copy_btn = QPushButton("Copy")
-        self.copy_btn.clicked.connect(self._copy_markdown)
-        self.export_btn = QPushButton("Export to Markdown")
-        self.export_btn.clicked.connect(self._export_markdown)
-        self.status_label = QLabel("Ready")
-        bottom.addWidget(self.copy_btn)
-        bottom.addWidget(self.export_btn)
-        bottom.addStretch()
-        bottom.addWidget(self.status_label)
-        root.addLayout(bottom)
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        self.dispose()
+        super().closeEvent(event)
 
     def _connect_signals(self) -> None:
         self.signals.context_ready.connect(self._on_context_ready)
@@ -382,143 +405,122 @@ class CopilotOverlay(QWidget):
         self.signals.request_finished.connect(self._on_request_finished)
         self.signals.backends_discovered.connect(self._populate_backends)
 
-    def _set_busy(self, busy: bool, backend_label: str = "") -> None:
-        """Toggle busy controls and show immediate live progress in output & status."""
-        self.ask_btn.setEnabled(not busy)
-        self.summarize_btn.setEnabled(not busy)
-        self.refresh_ctx_btn.setEnabled(not busy)
-        self.stop_btn.setEnabled(busy)
-        self.stop_btn.setVisible(busy)
-        if busy:
-            GLOBAL_KILL_SWITCH.reset()
-            label = backend_label or self.backend_combo.currentText()
-            self.output_viewer.setMarkdown(f"⏳ Running via **{label}**...")
-            self.status_label.setText(f"Running via {label}...")
-
-    def _stop_active_request(self) -> None:
-        """Trigger KillSwitch immediately to abort a slow or stalled backend."""
-        GLOBAL_KILL_SWITCH.trigger()
-        self.stop_btn.setEnabled(False)
-        self.status_label.setText("⛔ Stopping request...")
-
-    def _on_request_finished(self) -> None:
-        self._set_busy(False)
+    def push_all_state_to_web(self) -> None:
+        """Emit initial privacy, backend, and template state to the loaded WebView."""
+        self._emit_privacy_badge()
+        self.bridge.privateModeSynced.emit(self.private_mode)
+        self.bridge.backendsUpdated.emit(
+            json.dumps(self._backend_items), self.llm_client.backend_selection
+        )
+        self.reload_templates()
 
     def reload_templates(self) -> None:
-        """Load saved SQLite summary templates into the preset selector."""
-        for idx in range(self.preset_combo.count() - 1, -1, -1):
-            data = self.preset_combo.itemData(idx)
-            if isinstance(data, tuple) and data[0] == "saved":
-                self.preset_combo.removeItem(idx)
-        for tpl in self.storage.list_summary_templates():
-            self.preset_combo.addItem(f"Template: {tpl.name}", ("saved", tpl.instruction))
+        """Send saved SQLite summary templates to the WebView."""
+        templates = [
+            {"name": tpl.name, "instruction": tpl.instruction}
+            for tpl in self.storage.list_summary_templates()
+        ]
+        self.bridge.templatesUpdated.emit(json.dumps(templates))
 
-    def _update_badge(self, tier: PrivacyTier) -> None:
-        if tier == PrivacyTier.TIER_1_BLOCKED:
-            self.badge_label.setText("⛔ Blocked (Tier 1)")
-            self.badge_label.setStyleSheet(
-                "padding: 4px 10px; border-radius: 10px; font-weight: bold; "
-                "background-color: #fce8e6; color: #c5221f;"
-            )
-        elif tier == PrivacyTier.TIER_2_PRIVATE or self.private_toggle.isChecked():
-            self.badge_label.setText("🔒 Local (Private)")
-            self.badge_label.setStyleSheet(
-                "padding: 4px 10px; border-radius: 10px; font-weight: bold; "
-                "background-color: #fef7e0; color: #b06000;"
-            )
+    def _emit_privacy_badge(self) -> None:
+        routing = self._get_effective_routing()
+        if routing.tier == PrivacyTier.TIER_1_BLOCKED:
+            self.bridge.privacyUpdated.emit("tier-blocked", "⛔ Blocked")
+        elif routing.tier == PrivacyTier.TIER_2_PRIVATE or self.private_mode:
+            self.bridge.privacyUpdated.emit("tier-local", "🔒 Local")
         else:
-            self.badge_label.setText("☁️ Cloud (General)")
-            self.badge_label.setStyleSheet(
-                "padding: 4px 10px; border-radius: 10px; font-weight: bold; "
-                "background-color: #e6f4ea; color: #137333;"
-            )
+            self.bridge.privacyUpdated.emit("tier-cloud", "☁️ Cloud")
 
-    def _on_private_toggle_changed(self) -> None:
+    def set_private_mode(self, enabled: bool) -> None:
+        """Toggle Private Mode and refresh routing classification."""
+        self.private_mode = bool(enabled)
         if self.current_context and self.current_context.routing:
-            new_decision = classify_context(
+            self.current_context.routing = classify_context(
                 process_name=self.current_context.process_name,
                 window_title=self.current_context.window_title,
                 text_content="\n".join(self.current_context.text_blocks),
                 url_hint=self.current_context.url_hint,
-                manual_private=self.private_toggle.isChecked(),
+                manual_private=self.private_mode,
             )
-            self.current_context.routing = new_decision
-            self._update_badge(new_decision.tier)
-        else:
-            tier = (
-                PrivacyTier.TIER_2_PRIVATE
-                if self.private_toggle.isChecked()
-                else PrivacyTier.TIER_3_GENERAL
-            )
-            self._update_badge(tier)
+        self.bridge.privateModeSynced.emit(self.private_mode)
+        self._emit_privacy_badge()
 
-    def refresh_backends_async(self) -> None:
-        """Scan local AI runtimes and open desktop chatbots off the GUI thread."""
-
-        def worker() -> None:
-            runtimes = discover_local_runtimes()
-            chatbots = discover_open_chatbots()
-            self.signals.backends_discovered.emit(runtimes, chatbots)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def refresh_backends(self, scan_live: bool = True) -> None:
-        """Populate backend selector with Local AIs, open Desktop Chatbots, and Cloud APIs."""
-        runtimes = discover_local_runtimes() if scan_live else []
-        chatbots = discover_open_chatbots() if scan_live else []
-        self._populate_backends(runtimes, chatbots)
-
-    def _populate_backends(self, runtimes: list, chatbots: list) -> None:
-        previous = self.backend_combo.currentData()
-        self.backend_combo.blockSignals(True)
-        self.backend_combo.clear()
-        self.backend_combo.addItem("Auto (Zero-Key / Cloud)", "auto")
-
-        for rt in runtimes:
-            if rt.models:
-                for model in rt.models[:5]:
-                    self.backend_combo.addItem(
-                        f"🔒 Local: {rt.display_name} ({model})",
-                        f"local:{rt.name}:{model}",
-                    )
-            else:
-                self.backend_combo.addItem(
-                    f"🔒 Local: {rt.display_name}",
-                    f"local:{rt.name}:",
-                )
-        for bot in chatbots:
-            self.backend_combo.addItem(
-                f"💬 Chatbot: {bot.display_name}",
-                f"chatbot:{bot.key}",
-            )
-
-        self.backend_combo.addItem("☁️ Cloud: Gemini", "gemini")
-        self.backend_combo.addItem("☁️ Cloud: Groq", "groq")
-
-        if previous is not None:
-            idx = self.backend_combo.findData(previous)
-            if idx >= 0:
-                self.backend_combo.setCurrentIndex(idx)
-        self.backend_combo.blockSignals(False)
-        self._on_backend_changed()
-
-    def _on_backend_changed(self) -> None:
-        selection = self.backend_combo.currentData()
-        if not isinstance(selection, str):
-            return
+    def set_backend(self, selection: str) -> None:
+        """Update active LLM/Chatbot backend selection."""
         self.llm_client.backend_selection = selection
         if selection in {"gemini", "groq"}:
             self.llm_client.cloud_provider_override = selection
         else:
             self.llm_client.cloud_provider_override = None
 
-    def _on_provider_changed(self) -> None:
-        self._on_backend_changed()
+    def refresh_backends_async(self) -> None:
+        """Scan local AI runtimes and open desktop chatbots off the GUI thread."""
+
+        def worker() -> None:
+            try:
+                runtimes = discover_local_runtimes()
+                chatbots = discover_open_chatbots()
+                self.signals.backends_discovered.emit(runtimes, chatbots)
+            except BaseException:
+                _LOGGER.error("Backend discovery error:\n%s", traceback.format_exc())
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def refresh_backends(self, scan_live: bool = True) -> None:
+        runtimes = discover_local_runtimes() if scan_live else []
+        chatbots = discover_open_chatbots() if scan_live else []
+        self._populate_backends(runtimes, chatbots)
+
+    def _populate_backends(self, runtimes: list, chatbots: list) -> None:
+        items: list[dict[str, str]] = [{"value": "auto", "label": "Auto (Zero-Key / Cloud)"}]
+        for rt in runtimes:
+            if rt.models:
+                for model in rt.models[:5]:
+                    items.append(
+                        {
+                            "value": f"local:{rt.name}:{model}",
+                            "label": f"🔒 Local: {rt.display_name} ({model})",
+                        }
+                    )
+            else:
+                items.append(
+                    {"value": f"local:{rt.name}:", "label": f"🔒 Local: {rt.display_name}"}
+                )
+        for bot in chatbots:
+            items.append(
+                {"value": f"chatbot:{bot.key}", "label": f"💬 Chatbot: {bot.display_name}"}
+            )
+        items.append({"value": "gemini", "label": "☁️ Cloud: Gemini"})
+        items.append({"value": "groq", "label": "☁️ Cloud: Groq"})
+        self._backend_items = items
+        self.bridge.backendsUpdated.emit(json.dumps(items), self.llm_client.backend_selection)
+
+    def _set_busy(self, busy: bool, backend_label: str = "") -> None:
+        self.is_busy = busy
+        if busy:
+            GLOBAL_KILL_SWITCH.reset()
+            self.status_text = f"Running via {backend_label}..."
+        self.bridge.busyChanged.emit(busy, backend_label)
+
+    def _stop_active_request(self) -> None:
+        GLOBAL_KILL_SWITCH.trigger()
+        self.status_text = "⛔ Stopping request..."
+        self.bridge.statusUpdated.emit(self.status_text)
+
+    def notify_kill_switch(self) -> None:
+        """Surface emergency KillSwitch trigger in status and feed."""
+        self.status_text = "⚠️ Emergency Kill Switch triggered!"
+        self.bridge.statusUpdated.emit(self.status_text)
+        self.bridge.errorReceived.emit("Emergency Kill Switch activated by user.")
+
+    def _on_request_finished(self) -> None:
+        self._set_busy(False)
 
     def capture_active_window_async(self, target_hwnd: int | None = None) -> None:
         """Read the active non-self window in a background thread."""
-        self.status_label.setText("Reading active window via UIA...")
-        manual_priv = self.private_toggle.isChecked()
+        self.status_text = "Reading active window via UIA..."
+        self.bridge.statusUpdated.emit(self.status_text)
+        manual_priv = self.private_mode
 
         def worker() -> None:
             try:
@@ -538,26 +540,25 @@ class CopilotOverlay(QWidget):
 
     def _on_context_ready(self, ctx: WindowContext) -> None:
         self.current_context = ctx
-        tier = ctx.routing.tier if ctx.routing else PrivacyTier.TIER_3_GENERAL
-        self._update_badge(tier)
-        self.target_label.setText(f"Target: {ctx.window_title} ({ctx.process_name})")
-
+        self._emit_privacy_badge()
         if ctx.blocked:
             self.current_document = None
-            self.output_viewer.setMarkdown(
-                "**Blocked (Tier 1):** This application or page is excluded from inspection."
+            self.status_text = "Blocked (Tier 1)"
+            self.bridge.targetUpdated.emit(ctx.window_title, ctx.process_name, self.status_text)
+            self.bridge.errorReceived.emit(
+                "Blocked (Tier 1): This application or page is excluded from inspection."
             )
-            self.status_label.setText("Blocked")
             return
 
         self.current_document = extract_document_from_context(ctx)
-        self.status_label.setText(
+        self.status_text = (
             f"Loaded {len(ctx.controls)} controls, {len(self.current_document.text)} chars"
         )
+        self.bridge.targetUpdated.emit(ctx.window_title, ctx.process_name, self.status_text)
 
     def _get_effective_routing(self) -> RoutingDecision:
         if self.current_context and self.current_context.routing:
-            if self.private_toggle.isChecked() and self.current_context.routing.tier != PrivacyTier.TIER_1_BLOCKED:
+            if self.private_mode and self.current_context.routing.tier != PrivacyTier.TIER_1_BLOCKED:
                 return RoutingDecision(
                     tier=PrivacyTier.TIER_2_PRIVATE,
                     reasons=list(self.current_context.routing.reasons) + ["manual_private_toggle"],
@@ -566,42 +567,48 @@ class CopilotOverlay(QWidget):
                     allow_cloud=False,
                 )
             return self.current_context.routing
-        if self.private_toggle.isChecked():
+        if self.private_mode:
             return RoutingDecision(tier=PrivacyTier.TIER_2_PRIVATE, allow_read=True, allow_cloud=False)
         return RoutingDecision(tier=PrivacyTier.TIER_3_GENERAL, allow_read=True, allow_cloud=True)
 
-    def _show_payload_preview(self) -> None:
+    def _emit_payload_preview(self) -> None:
         if not self.current_document:
-            QMessageBox.information(self, "Payload Preview", "No window context loaded yet.")
+            self.bridge.payloadPreviewReady.emit("Payload Preview", "No window context loaded yet.")
             return
         routing = self._get_effective_routing()
-        text = self.current_document.text
         if routing.tier == PrivacyTier.TIER_1_BLOCKED:
-            QMessageBox.warning(self, "Payload Preview", "Tier 1 Blocked: No payload will be sent.")
+            self.bridge.payloadPreviewReady.emit(
+                "Payload Preview (Blocked)", "Tier 1 Blocked: No payload will be sent."
+            )
             return
+        text = self.current_document.text
         if routing.tier == PrivacyTier.TIER_3_GENERAL:
             text = redact_for_cloud(text)
         preview = wrap_untrusted_context(text[:2500], "preview")
-        QMessageBox.information(
-            self,
-            f"Payload Preview ({routing.tier.value})",
-            preview,
+        self.bridge.payloadPreviewReady.emit(
+            f"Payload Preview ({routing.tier.value})", preview
         )
 
-    def run_summary_async(self, explicit_redacted_cloud: bool = False) -> None:
+    def run_summary_async(
+        self,
+        explicit_redacted_cloud: bool = False,
+        *,
+        preset_override: str = "eli5",
+        custom_override: str = "",
+    ) -> None:
         """Summarize the loaded document in a background thread."""
         if not self.current_document:
-            self.status_label.setText("Read an active window first.")
+            self.status_text = "Read an active window first."
+            self.bridge.errorReceived.emit("Read an active window first before summarizing.")
             return
 
         routing = self._get_effective_routing()
-        data = self.preset_combo.currentData()
-        if isinstance(data, tuple) and data[0] == "saved":
+        if preset_override.startswith("saved:"):
             preset = "custom"
-            custom_instr = data[1]
+            custom_instr = preset_override.split(":", 1)[1]
         else:
-            preset = str(data or "eli5")
-            custom_instr = self.prompt_input.text().strip()
+            preset = preset_override or "eli5"
+            custom_instr = custom_override.strip()
 
         doc = self.current_document
         backend_label = self.llm_client.describe_target_backend(routing)
@@ -620,7 +627,12 @@ class CopilotOverlay(QWidget):
                 self.signals.summary_ready.emit(res.markdown, f"{res.backend}:{res.model}")
             except OllamaOfflineError as exc:
                 self.signals.ollama_offline.emit(
-                    str(exc), lambda: self.run_summary_async(explicit_redacted_cloud=True)
+                    str(exc),
+                    lambda: self.run_summary_async(
+                        explicit_redacted_cloud=True,
+                        preset_override=preset_override,
+                        custom_override=custom_override,
+                    ),
                 )
             except BaseException as exc:
                 _LOGGER.error("Summary worker error:\n%s", traceback.format_exc())
@@ -630,21 +642,26 @@ class CopilotOverlay(QWidget):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def run_ask_or_action_async(self, explicit_redacted_cloud: bool = False) -> None:
+    def run_ask_or_action_async(
+        self,
+        explicit_redacted_cloud: bool = False,
+        *,
+        prompt_override: str = "",
+    ) -> None:
         """Ask a grounded Q&A or request a structured UIA action plan off the GUI thread."""
-        question = self.prompt_input.text().strip()
+        question = prompt_override.strip()
         if not question:
             return
         if not self.current_context:
-            self.output_viewer.setMarkdown(
-                "ℹ️ Click **Read Active Window** (or **Ask Copilot**) first to load context."
+            self.status_text = "Read an active window first."
+            self.bridge.errorReceived.emit(
+                "Click Read Active Window (or Ask Copilot) first to load target context."
             )
-            self.status_label.setText("Read an active window first.")
             return
 
         ctx = self.current_context
         routing = self._get_effective_routing()
-        auto_run_safe = self.auto_run_safe_checkbox.isChecked()
+        auto_run_safe = self.auto_run_safe
         is_action_req = any(
             kw in question.lower()
             for kw in ("click", "fill", "type", "toggle", "check", "press", "set ", "fix ")
@@ -703,7 +720,10 @@ class CopilotOverlay(QWidget):
                     self.signals.summary_ready.emit(resp.content, f"{resp.backend}:{resp.model}")
             except OllamaOfflineError as exc:
                 self.signals.ollama_offline.emit(
-                    str(exc), lambda: self.run_ask_or_action_async(explicit_redacted_cloud=True)
+                    str(exc),
+                    lambda: self.run_ask_or_action_async(
+                        explicit_redacted_cloud=True, prompt_override=question
+                    ),
                 )
             except BaseException as exc:
                 _LOGGER.error("Ask/action worker error:\n%s", traceback.format_exc())
@@ -714,11 +734,13 @@ class CopilotOverlay(QWidget):
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_summary_ready(self, markdown_text: str, backend_label: str) -> None:
-        self.output_viewer.setMarkdown(markdown_text)
-        self.status_label.setText(f"Done ({backend_label})")
+        self.last_markdown = markdown_text
+        self.status_text = f"Done ({backend_label})"
+        self.bridge.responseReceived.emit(markdown_text, backend_label)
 
     def _on_ollama_offline(self, message: str, retry_cloud_cb: Callable[[], None]) -> None:
-        self.status_label.setText("Paused (Ollama offline)")
+        self.status_text = "Paused (Ollama offline)"
+        self.bridge.statusUpdated.emit(self.status_text)
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Warning)
         box.setWindowTitle("Local Ollama Offline — Zero-Leak Protection")
@@ -733,22 +755,23 @@ class CopilotOverlay(QWidget):
 
     def _on_action_plan_ready(self, validated: ValidatedActionPlan) -> None:
         self.pending_plan = validated
-        lines = [f"Summary: {validated.plan.summary}"]
-        if validated.is_high_risk:
-            lines.append(f"⚠️ HIGH-RISK DETECTED: {', '.join(validated.high_risk_reasons)}")
-        for idx, step in enumerate(validated.plan.steps, start=1):
-            lines.append(f"{idx}. {step.action}({step.el_id}, value={step.value!r}) — {step.reason}")
-        self.action_preview_text.setPlainText("\n".join(lines))
-        self.action_frame.setVisible(True)
-        self.status_label.setText("Awaiting action confirmation")
+        self.status_text = "Awaiting action confirmation"
+        payload = {
+            "summary": validated.plan.summary,
+            "is_high_risk": validated.is_high_risk,
+            "high_risk_reasons": validated.high_risk_reasons,
+            "steps": [s.model_dump() for s in validated.plan.steps],
+        }
+        self.bridge.actionPlanProposed.emit(json.dumps(payload))
+        self.bridge.statusUpdated.emit(self.status_text)
 
     def _confirm_and_run_action(self) -> None:
         if not self.pending_plan or not self.current_context:
             return
         plan = self.pending_plan
         ctx = self.current_context
-        self.action_frame.setVisible(False)
-        self.status_label.setText("Executing UIA actions...")
+        self.bridge.actionCleared.emit()
+        self._set_busy(True, "UIA Action Engine")
 
         def worker() -> None:
             try:
@@ -769,37 +792,36 @@ class CopilotOverlay(QWidget):
 
     def _cancel_action_preview(self) -> None:
         self.pending_plan = None
-        self.action_frame.setVisible(False)
-        self.status_label.setText("Action cancelled")
+        self.status_text = "Action cancelled"
+        self.bridge.actionCleared.emit()
+        self.bridge.statusUpdated.emit(self.status_text)
 
     def _on_action_executed(self, msg: str) -> None:
         self.pending_plan = None
-        self.status_label.setText(msg)
+        self.status_text = msg
+        self.bridge.actionCleared.emit()
+        self.bridge.statusUpdated.emit(msg)
 
     def _on_task_failed(self, err: str) -> None:
-        self.output_viewer.setMarkdown(f"### ⚠️ Error\n\n`{err}`")
-        self.status_label.setText(f"Error: {err[:80]}")
+        self.last_error = err
+        self.status_text = f"Error: {err[:80]}"
+        self.bridge.errorReceived.emit(err)
 
-    def _save_custom_template(self) -> None:
-        instr = self.prompt_input.text().strip()
-        if not instr:
-            QMessageBox.information(self, "Save Template", "Enter a custom instruction first.")
+    def _save_custom_template_text(self, instr: str) -> None:
+        cleaned = instr.strip()
+        if not cleaned:
+            self.bridge.errorReceived.emit("Enter a custom instruction in the prompt box first.")
             return
         name, ok = QInputDialog.getText(self, "Save Summary Template", "Template name:")
         if ok and name.strip():
-            self.storage.save_summary_template(name.strip(), instr)
+            self.storage.save_summary_template(name.strip(), cleaned)
             self.reload_templates()
 
-    def _copy_markdown(self) -> None:
-        cb = QApplication.clipboard()
-        if cb is not None:
-            cb.setText(self.output_viewer.toMarkdown())
-            self.status_label.setText("Copied Markdown")
-
-    def _export_markdown(self) -> None:
+    def _export_markdown_text(self, text: str) -> None:
         path, _ = QFileDialog.getSaveFileName(
             self, "Export Summary", "summary.md", "Markdown Files (*.md)"
         )
         if path:
-            Path(path).write_text(self.output_viewer.toMarkdown(), encoding="utf-8")
-            self.status_label.setText(f"Exported to {Path(path).name}")
+            Path(path).write_text(text, encoding="utf-8")
+            self.status_text = f"Exported to {Path(path).name}"
+            self.bridge.statusUpdated.emit(self.status_text)

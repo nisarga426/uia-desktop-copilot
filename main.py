@@ -65,12 +65,12 @@ def main() -> int:
         overlay.capture_active_window_async(target_hwnd=target_hwnd)
 
     def _toggle_private() -> None:
-        overlay.private_toggle.setChecked(not overlay.private_toggle.isChecked())
+        overlay.set_private_mode(not overlay.private_mode)
 
     def _trigger_kill() -> None:
         GLOBAL_KILL_SWITCH.trigger()
         _LOGGER.warning("Emergency Kill Switch activated by user hotkey.")
-        overlay.status_label.setText("⚠️ Emergency Kill Switch triggered!")
+        overlay.notify_kill_switch()
 
     def _show_preflight(task: ScheduledTaskRecord) -> None:
         popup = PreflightPopup(task, countdown_seconds=task.warn_before_minutes * 60)

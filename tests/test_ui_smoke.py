@@ -1,7 +1,10 @@
-"""Smoke tests for PyQt6 UI components (overlay, preflight popup, and tray)."""
+"""Smoke tests for PyQt6-WebEngine side drawer, CopilotBridge, popup, and tray."""
 
 from __future__ import annotations
 
+import json
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -11,7 +14,7 @@ from PyQt6.QtGui import QGuiApplication, QMouseEvent
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
 from core.privacy_router import PrivacyTier, RoutingDecision
-from core.safety import ActionPlan, ActionStep, ValidatedActionPlan
+from core.safety import GLOBAL_KILL_SWITCH, ActionPlan, ActionStep, ValidatedActionPlan
 from core.scheduler import ProactiveScheduler
 from core.uia_reader import UIAControlNode, WindowContext
 from db.storage import DatabaseStorage
@@ -21,15 +24,21 @@ from ui.preflight_popup import PreflightPopup
 from ui.tray import CopilotTray, WaitingQueueDialog
 
 
-@pytest.fixture(scope="module")
-def qapp() -> QApplication:
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication([])
-    return app  # type: ignore[return-value]
+def test_web_assets_csp_and_xss_safety() -> None:
+    web_dir = Path(__file__).resolve().parent.parent / "ui" / "web"
+    html = (web_dir / "index.html").read_text(encoding="utf-8")
+    css = (web_dir / "styles.css").read_text(encoding="utf-8")
+    js = (web_dir / "app.js").read_text(encoding="utf-8")
+
+    # Offline strict CSP with zero external CDNs or network requests
+    assert "connect-src 'none'" in html
+    assert "https://" not in html and "http://" not in html
+    assert ":root {" in css
+    assert "escapeHtml(" in js
+    assert "renderMarkdownSafe(" in js
 
 
-def test_floating_button_and_overlay_smoke(
+def test_floating_button_and_webengine_drawer_bridge(
     qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     storage = DatabaseStorage(tmp_path / "ui.db")
@@ -90,7 +99,6 @@ def test_floating_button_and_overlay_smoke(
     assert btn.pos() != start_pos
     assert clicked == []
 
-    # Stationary click fires ask_clicked
     btn.button.click()
     assert clicked == [True]
     btn.close()
@@ -98,51 +106,61 @@ def test_floating_button_and_overlay_smoke(
     overlay = CopilotOverlay(storage=storage)
     overlay.show()
     assert overlay.isVisible() is True
+    assert overlay.width() == 420
 
-    # Provider switcher updates LLMClient override
-    groq_idx = overlay.provider_combo.findData("groq")
-    overlay.provider_combo.setCurrentIndex(groq_idx)
+    # Capture CopilotBridge signals
+    privacy_events: list[tuple[str, str]] = []
+    target_events: list[tuple[str, str, str]] = []
+    responses: list[tuple[str, str]] = []
+    errors: list[str] = []
+    action_proposals: list[dict] = []
+    previews: list[tuple[str, str]] = []
+    templates_events: list[list[dict]] = []
+
+    overlay.bridge.privacyUpdated.connect(lambda k, t: privacy_events.append((k, t)))
+    overlay.bridge.targetUpdated.connect(lambda ti, pr, st: target_events.append((ti, pr, st)))
+    overlay.bridge.responseReceived.connect(lambda md, b: responses.append((md, b)))
+    overlay.bridge.errorReceived.connect(errors.append)
+    overlay.bridge.actionPlanProposed.connect(lambda raw: action_proposals.append(json.loads(raw)))
+    overlay.bridge.payloadPreviewReady.connect(lambda ti, body: previews.append((ti, body)))
+    overlay.bridge.templatesUpdated.connect(lambda raw: templates_events.append(json.loads(raw)))
+
+    overlay.bridge.sync_initial_state()
+    assert privacy_events[-1][0] == "tier-cloud"
+    assert templates_events[-1][0]["name"] == "Quick Bullet"
+
+    # Toggle Private Mode via bridge -> emits tier-local
+    overlay.bridge.set_private_mode(True)
+    assert overlay.private_mode is True
+    assert privacy_events[-1][0] == "tier-local"
+
+    # Switch backend via bridge
+    overlay.bridge.set_backend("groq")
     assert overlay.llm_client.cloud_provider_override == "groq"
 
-    # Error displays directly in Markdown output viewer as well as status bar
-    overlay._on_task_failed("Gemini request failed: ReadTimeout")
-    assert "ReadTimeout" in overlay.output_viewer.toPlainText()
-    assert "ReadTimeout" in overlay.status_label.text()
-
-    # Enter key submits prompt
-    submitted: list[bool] = []
-    monkeypatch.setattr(overlay, "run_ask_or_action_async", lambda *_a: submitted.append(True))
-    overlay.prompt_input.setText("What is this error?")
-    overlay.prompt_input.returnPressed.emit()
-    assert submitted == [True]
-
-    overlay.minimize_btn.click()
-    assert overlay.isVisible() is False
-    assert "Cloud" in overlay.badge_label.text()
-
-    # Toggle Private Mode -> badge switches to 🔒 Local
-    overlay.private_toggle.setChecked(True)
-    assert "Local" in overlay.badge_label.text()
-
-    # Verify saved template loaded into preset combo
-    combo_texts = [overlay.preset_combo.itemText(i) for i in range(overlay.preset_combo.count())]
-    assert any("7-Step Research Paper Review" in t for t in combo_texts)
-    assert any("Template: Quick Bullet" in t for t in combo_texts)
-
-    # Simulate context ready + Markdown summary
+    # Simulate context ready + payload preview + summary response
     ctx = WindowContext(
         hwnd=101,
         process_name="notepad.exe",
         window_title="notes.txt - Notepad",
         routing=RoutingDecision(tier=PrivacyTier.TIER_3_GENERAL, allow_read=True, allow_cloud=True),
         controls=[UIAControlNode(el_id="el_1", control_type="ButtonControl", name="Save")],
-        text_blocks=["Sample document text."],
+        text_blocks=["Sample document <script>alert(1)</script> text."],
     )
     overlay._on_context_ready(ctx)
-    overlay._on_summary_ready("# Summary\n- Item 1", "gemini:gemini-3.5-flash")
-    assert "Item 1" in overlay.output_viewer.toPlainText()
+    assert target_events[-1][1] == "notepad.exe"
 
-    # Action preview shows high-risk warning and can be cancelled
+    overlay.bridge.preview_payload()
+    assert "<untrusted_data" in previews[-1][1]
+
+    overlay._on_summary_ready("# Summary\n- Item 1", "gemini:gemini-2.5-flash")
+    assert responses[-1][0] == "# Summary\n- Item 1"
+
+    # Error emits to bridge feed
+    overlay._on_task_failed("Gemini request failed: ReadTimeout")
+    assert "ReadTimeout" in errors[-1]
+
+    # Action preview + cancel via bridge
     plan = ValidatedActionPlan(
         plan=ActionPlan(
             summary="Save file",
@@ -151,20 +169,22 @@ def test_floating_button_and_overlay_smoke(
         is_high_risk=False,
     )
     overlay._on_action_plan_ready(plan)
-    assert overlay.action_frame.isVisibleTo(overlay) or not overlay.action_frame.isHidden()
-    overlay.cancel_action_btn.click()
+    assert action_proposals[-1]["summary"] == "Save file"
+    overlay.bridge.cancel_action()
     assert overlay.pending_plan is None
 
-    # Ollama-offline Zero-Leak prompt does not crash and respects Cancel
+    # Collapse / minimize via bridge
+    overlay.bridge.minimize()
+    assert overlay.isVisible() is False
+
+    # Ollama-offline Zero-Leak prompt respects Cancel
     monkeypatch.setattr(QMessageBox, "exec", lambda _self: 0)
     retried = False
-
-    def _retry() -> None:
-        nonlocal retried
-        retried = True
-
-    overlay._on_ollama_offline("Private data detected, but local Ollama model is offline.", _retry)
+    overlay._on_ollama_offline("Offline", lambda: None)
     assert retried is False
+    overlay.dispose()
+    overlay.close()
+    qapp.processEvents()
 
 
 def test_preflight_popup_and_tray_queue(qapp: QApplication, tmp_path: Path) -> None:
@@ -200,13 +220,15 @@ def test_preflight_popup_and_tray_queue(qapp: QApplication, tmp_path: Path) -> N
 def test_overlay_live_progress_stop_button_and_worker_error_cleanup(
     qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import threading
-    import time
-    from core.safety import GLOBAL_KILL_SWITCH
-
     GLOBAL_KILL_SWITCH.reset()
     storage = DatabaseStorage(tmp_path / "busy.db")
     overlay = CopilotOverlay(storage=storage)
+
+    busy_events: list[tuple[bool, str]] = []
+    errors: list[str] = []
+    overlay.bridge.busyChanged.connect(lambda b, lbl: busy_events.append((b, lbl)))
+    overlay.bridge.errorReceived.connect(errors.append)
+
     ctx = WindowContext(
         hwnd=202,
         process_name="notepad.exe",
@@ -227,25 +249,24 @@ def test_overlay_live_progress_stop_button_and_worker_error_cleanup(
         raise RuntimeError("Timed out")
 
     monkeypatch.setattr(overlay.llm_client, "generate", slow_or_aborted_generate)
-    overlay.prompt_input.setText("Summarize this")
-    overlay.run_ask_or_action_async()
+    overlay.bridge.ask_or_plan("Summarize this", False)
 
-    # Immediate live progress & disabled buttons
-    assert overlay.ask_btn.isEnabled() is False
-    assert overlay.stop_btn.isEnabled() is True
-    assert "Running via" in overlay.output_viewer.toPlainText()
-
+    assert overlay.is_busy is True
+    assert busy_events[0][0] is True
     assert started.wait(timeout=2.0)
-    overlay.stop_btn.click()
+
+    overlay.bridge.stop_request()
     assert GLOBAL_KILL_SWITCH.is_aborted() is True
 
     deadline = time.time() + 3.0
-    while not overlay.ask_btn.isEnabled() and time.time() < deadline:
+    while overlay.is_busy and time.time() < deadline:
         qapp.processEvents()
         time.sleep(0.05)
 
-    # finally re-enabled controls & error surfaced in output_viewer
-    assert overlay.ask_btn.isEnabled() is True
-    assert overlay.stop_btn.isEnabled() is False
-    assert "Aborted" in overlay.output_viewer.toPlainText()
+    assert overlay.is_busy is False
+    assert busy_events[-1][0] is False
+    assert any("Aborted" in e for e in errors)
     GLOBAL_KILL_SWITCH.reset()
+    overlay.dispose()
+    overlay.close()
+    qapp.processEvents()

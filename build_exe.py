@@ -36,6 +36,8 @@ def build() -> int:
         f"{ROOT / 'config' / 'excluded_apps.json'};config",
         "--add-data",
         f"{ROOT / 'config' / 'private_apps.json'};config",
+        "--add-data",
+        f"{ROOT / 'ui' / 'web'};ui/web",
         str(ROOT / "main.py"),
     ]
     res = subprocess.run(cmd, cwd=ROOT, check=False)

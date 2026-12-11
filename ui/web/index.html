@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self' 'unsafe-inline' qrc:; style-src 'self' 'unsafe-inline'; connect-src 'none';"
+  />
+  <title>Zero-Screenshot Windows AI Copilot</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="drawer-shell">
+    <!-- Minimal Header -->
+    <header id="drawer-header" class="drawer-header">
+      <div class="header-left">
+        <span id="privacy-pill" class="privacy-pill tier-cloud">☁️ Cloud</span>
+        <span id="target-chip" class="target-chip" title="No active window read yet">Target: None</span>
+      </div>
+      <div class="header-actions">
+        <button id="settings-btn" class="icon-btn" title="Settings & Privacy Controls" aria-label="Settings">⚙</button>
+        <button id="collapse-btn" class="icon-btn" title="Collapse to floating button & tray" aria-label="Collapse">→|</button>
+      </div>
+    </header>
+
+    <!-- Settings Popover -->
+    <section id="settings-popover" class="settings-popover hidden" aria-label="Settings">
+      <div class="setting-row">
+        <label for="backend-select">Backend / Model</label>
+        <div class="inline-group">
+          <select id="backend-select"></select>
+          <button id="refresh-backends-btn" class="small-btn" title="Refresh Local AI & Chatbots">↻</button>
+        </div>
+      </div>
+      <div class="setting-row row-split">
+        <label for="private-toggle">🔒 Force Private Mode (Local Only)</label>
+        <input id="private-toggle" type="checkbox" />
+      </div>
+      <div class="setting-row button-row">
+        <button id="read-window-btn" class="secondary-btn">Read Active Window</button>
+        <button id="preview-payload-btn" class="secondary-btn">Preview Payload</button>
+      </div>
+      <div class="setting-row button-row">
+        <button id="save-template-btn" class="secondary-btn">Save Prompt as Template</button>
+      </div>
+    </section>
+
+    <!-- Chat & Output Feed -->
+    <main id="chat-feed" class="chat-feed">
+      <div class="welcome-card">
+        <div class="welcome-title">Zero-Screenshot Windows Copilot</div>
+        <p>Reads active apps &amp; local PDFs via Windows UIA without ever capturing screenshots.</p>
+      </div>
+    </main>
+
+    <!-- Live Loading Bar -->
+    <div id="loading-card" class="loading-card hidden">
+      <span id="loading-text">⏳ Running...</span>
+      <button id="stop-btn" class="stop-btn">Stop</button>
+    </div>
+
+    <!-- Planned Action Confirmation Card -->
+    <section id="action-card" class="action-card hidden">
+      <div class="action-card-header">
+        <span>Proposed UIA Actions</span>
+        <span id="high-risk-badge" class="risk-badge hidden">⚠️ High Risk</span>
+      </div>
+      <div id="action-summary" class="action-summary"></div>
+      <ul id="action-steps" class="action-steps"></ul>
+      <div class="action-card-buttons">
+        <button id="run-action-btn" class="primary-btn">Run Action</button>
+        <button id="cancel-action-btn" class="secondary-btn">Cancel</button>
+      </div>
+    </section>
+
+    <!-- Pinned Bottom Composer -->
+    <footer class="composer">
+      <div class="quick-chips">
+        <button id="summarize-chip" class="chip-btn">Summarize</button>
+        <button id="eli5-chip" class="chip-btn">ELI5</button>
+        <select id="preset-select" class="chip-select" aria-label="Summary Preset">
+          <option value="eli5">Preset: ELI5</option>
+          <option value="research_7_step">Preset: 7-Step Paper</option>
+          <option value="action_items">Preset: Action Items</option>
+          <option value="custom">Preset: Custom</option>
+        </select>
+        <label class="chip-toggle" title="Auto-execute low-risk validated actions">
+          <input id="autorun-toggle" type="checkbox" />
+          <span>Auto-run</span>
+        </label>
+      </div>
+      <div class="input-row">
+        <textarea
+          id="prompt-input"
+          rows="2"
+          placeholder="Ask about the active window, summarize, or command a UI action (Enter to send)..."
+        ></textarea>
+        <button id="send-btn" class="send-btn" title="Send (Enter)">➤</button>
+      </div>
+      <div id="status-bar" class="status-bar">Ready</div>
+    </footer>
+  </div>
+
+  <!-- Payload Preview Modal -->
+  <div id="payload-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-content">
+      <div class="modal-header">
+        <span id="payload-modal-title">Payload Preview</span>
+        <button id="close-modal-btn" class="icon-btn">✕</button>
+      </div>
+      <pre id="payload-modal-body" class="payload-pre"></pre>
+    </div>
+  </div>
+
+  <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
