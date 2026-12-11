@@ -12,7 +12,7 @@ import traceback
 from pathlib import Path
 from typing import Callable
 
-from PyQt6.QtCore import QEvent, QObject, QPoint, Qt, QUrl, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QEvent, QObject, QPoint, Qt, QTimer, QUrl, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWebChannel import QWebChannel
 from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
@@ -34,7 +34,12 @@ from core.chatbot_bridge import discover_open_chatbots
 from core.doc_extractor import DocumentContent, extract_document_from_context
 from core.llm_client import HybridLLMClient, OllamaOfflineError
 from core.local_discovery import discover_local_runtimes
-from core.privacy_router import PrivacyTier, RoutingDecision, classify_context
+from core.privacy_router import (
+    PrivacyTier,
+    RoutingDecision,
+    classify_context,
+    classify_metadata,
+)
 from core.safety import (
     GLOBAL_KILL_SWITCH,
     ValidatedActionPlan,
@@ -43,7 +48,11 @@ from core.safety import (
     wrap_untrusted_context,
 )
 from core.summarizer import summarize_document
-from core.uia_reader import WindowContext, read_window_context
+from core.uia_reader import (
+    WindowContext,
+    get_foreground_window_metadata,
+    read_window_context,
+)
 from db.storage import DatabaseStorage
 
 _LOGGER = get_safe_logger("copilot.ui")
@@ -135,19 +144,12 @@ class FloatingAskButton(QWidget):
     def _capture_foreground_hwnd(self) -> None:
         """Cache the active non-self, non-taskbar foreground HWND before focus changes."""
         try:
-            user32 = ctypes.windll.user32
-            fg = int(user32.GetForegroundWindow() or 0)
-            if not fg or fg == int(self.winId()):
-                return
-            proc_id = ctypes.wintypes.DWORD()
-            user32.GetWindowThreadProcessId(fg, ctypes.byref(proc_id))
-            if proc_id.value == os.getpid():
-                return
-            cls_buf = ctypes.create_unicode_buffer(128)
-            user32.GetClassNameW(fg, cls_buf, 128)
-            if cls_buf.value in {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"}:
-                return
-            self.last_foreground_hwnd = fg
+            meta = get_foreground_window_metadata(
+                exclude_pids={os.getpid()},
+                exclude_hwnds={int(self.winId())},
+            )
+            if meta is not None:
+                self.last_foreground_hwnd = meta[0]
         except Exception:
             pass
 
@@ -304,6 +306,7 @@ class CopilotBridge(QObject):
 
     @pyqtSlot(int, int)
     def drag_by(self, dx: int, dy: int) -> None:
+        self.overlay._user_moved = True
         self.overlay.move(self.overlay.x() + dx, self.overlay.y() + dy)
 
 
@@ -324,6 +327,11 @@ class CopilotOverlay(QWidget):
         self.current_context: WindowContext | None = None
         self.current_document: DocumentContent | None = None
         self.pending_plan: ValidatedActionPlan | None = None
+        self.target_hwnd: int | None = None
+        self._tracked_meta: tuple[int, str, str] | None = None
+        self._tracked_routing: RoutingDecision | None = None
+        self._cached_local_runtimes: list = []
+        self._user_moved: bool = False
         self.private_mode: bool = False
         self.auto_run_safe: bool = False
         self.is_busy: bool = False
@@ -346,18 +354,28 @@ class CopilotOverlay(QWidget):
         self._build_webview()
         self._connect_signals()
 
-    def _dock_right_edge(self, width: int = 420, margin: int = 12) -> None:
-        """Position drawer along the right edge of the primary screen."""
+        self._fg_timer = QTimer(self)
+        self._fg_timer.setInterval(500)
+        self._fg_timer.timeout.connect(self._poll_foreground_window)
+        self._fg_timer.start()
+
+    def _dock_right_edge(self, width: int = 410, margin: int = 10) -> None:
+        """Position drawer flush to the right edge of the primary screen."""
         screen = QGuiApplication.primaryScreen()
         if screen is not None:
             geo = screen.availableGeometry()
             drawer_h = max(480, geo.height() - (margin * 2))
             self.resize(width, drawer_h)
-            x = max(geo.left(), geo.right() - width - margin)
-            y = geo.top() + margin
+            x = max(geo.left(), geo.x() + geo.width() - width - margin)
+            y = geo.y() + margin
             self.move(x, y)
         else:
             self.resize(width, 720)
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        if not self._user_moved:
+            self._dock_right_edge()
+        super().showEvent(event)
 
     def _build_webview(self) -> None:
         layout = QVBoxLayout(self)
@@ -382,13 +400,42 @@ class CopilotOverlay(QWidget):
         layout.addWidget(self.web_view)
 
     def dispose(self) -> None:
-        """Release QWebChannel and QWebEnginePage cleanly on shutdown/test teardown."""
+        """Release QWebChannel, timer, and QWebEnginePage cleanly on shutdown/test teardown."""
         try:
+            self._fg_timer.stop()
             self.web_view.stop()
             self._web_page.setWebChannel(None)
             self.channel.deregisterObject(self.bridge)
         except Exception:
             pass
+
+    def _poll_foreground_window(self) -> None:
+        """Track active non-copilot window metadata and update target chip + privacy tier."""
+        try:
+            meta = get_foreground_window_metadata(
+                exclude_pids={os.getpid()},
+                exclude_hwnds={int(self.winId())},
+            )
+        except Exception:
+            return
+        if meta is None or meta == self._tracked_meta:
+            return
+
+        hwnd, proc_name, title = meta
+        self._tracked_meta = meta
+        self.target_hwnd = hwnd
+        decision = classify_metadata(process_name=proc_name, window_title=title)
+        if self.private_mode and decision.tier != PrivacyTier.TIER_1_BLOCKED:
+            decision = RoutingDecision(
+                tier=PrivacyTier.TIER_2_PRIVATE,
+                reasons=list(decision.reasons) + ["manual_private_toggle"],
+                allow_read=True,
+                allow_cloud=False,
+            )
+        self._tracked_routing = decision
+        self.status_text = f"Active: {proc_name or title}"
+        self.bridge.targetUpdated.emit(title, proc_name, self.status_text)
+        self._emit_privacy_badge()
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self.dispose()
@@ -424,12 +471,12 @@ class CopilotOverlay(QWidget):
 
     def _emit_privacy_badge(self) -> None:
         routing = self._get_effective_routing()
-        if routing.tier == PrivacyTier.TIER_1_BLOCKED:
-            self.bridge.privacyUpdated.emit("tier-blocked", "⛔ Blocked")
-        elif routing.tier == PrivacyTier.TIER_2_PRIVATE or self.private_mode:
-            self.bridge.privacyUpdated.emit("tier-local", "🔒 Local")
-        else:
-            self.bridge.privacyUpdated.emit("tier-cloud", "☁️ Cloud")
+        tier_css, pill_text = self.llm_client.resolve_effective_badge(
+            routing,
+            manual_private=self.private_mode,
+            cached_local_runtimes=self._cached_local_runtimes,
+        )
+        self.bridge.privacyUpdated.emit(tier_css, pill_text)
 
     def set_private_mode(self, enabled: bool) -> None:
         """Toggle Private Mode and refresh routing classification."""
@@ -446,12 +493,13 @@ class CopilotOverlay(QWidget):
         self._emit_privacy_badge()
 
     def set_backend(self, selection: str) -> None:
-        """Update active LLM/Chatbot backend selection."""
+        """Update active LLM/Chatbot backend selection and sync privacy badge."""
         self.llm_client.backend_selection = selection
         if selection in {"gemini", "groq"}:
             self.llm_client.cloud_provider_override = selection
         else:
             self.llm_client.cloud_provider_override = None
+        self._emit_privacy_badge()
 
     def refresh_backends_async(self) -> None:
         """Scan local AI runtimes and open desktop chatbots off the GUI thread."""
@@ -472,6 +520,7 @@ class CopilotOverlay(QWidget):
         self._populate_backends(runtimes, chatbots)
 
     def _populate_backends(self, runtimes: list, chatbots: list) -> None:
+        self._cached_local_runtimes = list(runtimes)
         items: list[dict[str, str]] = [{"value": "auto", "label": "Auto (Zero-Key / Cloud)"}]
         for rt in runtimes:
             if rt.models:
@@ -494,6 +543,7 @@ class CopilotOverlay(QWidget):
         items.append({"value": "groq", "label": "☁️ Cloud: Groq"})
         self._backend_items = items
         self.bridge.backendsUpdated.emit(json.dumps(items), self.llm_client.backend_selection)
+        self._emit_privacy_badge()
 
     def _set_busy(self, busy: bool, backend_label: str = "") -> None:
         self.is_busy = busy
@@ -518,6 +568,7 @@ class CopilotOverlay(QWidget):
 
     def capture_active_window_async(self, target_hwnd: int | None = None) -> None:
         """Read the active non-self window in a background thread."""
+        hwnd_to_read = target_hwnd or self.target_hwnd
         self.status_text = "Reading active window via UIA..."
         self.bridge.statusUpdated.emit(self.status_text)
         manual_priv = self.private_mode
@@ -525,7 +576,7 @@ class CopilotOverlay(QWidget):
         def worker() -> None:
             try:
                 ctx = read_window_context(
-                    hwnd=target_hwnd,
+                    hwnd=hwnd_to_read,
                     exclude_pids={os.getpid()},
                     manual_private=manual_priv,
                 )
@@ -540,6 +591,7 @@ class CopilotOverlay(QWidget):
 
     def _on_context_ready(self, ctx: WindowContext) -> None:
         self.current_context = ctx
+        self.target_hwnd = ctx.hwnd or self.target_hwnd
         self._emit_privacy_badge()
         if ctx.blocked:
             self.current_document = None
@@ -557,16 +609,21 @@ class CopilotOverlay(QWidget):
         self.bridge.targetUpdated.emit(ctx.window_title, ctx.process_name, self.status_text)
 
     def _get_effective_routing(self) -> RoutingDecision:
-        if self.current_context and self.current_context.routing:
-            if self.private_mode and self.current_context.routing.tier != PrivacyTier.TIER_1_BLOCKED:
+        base = (
+            self._tracked_routing
+            if self._tracked_routing is not None
+            else (self.current_context.routing if self.current_context else None)
+        )
+        if base is not None:
+            if self.private_mode and base.tier != PrivacyTier.TIER_1_BLOCKED:
                 return RoutingDecision(
                     tier=PrivacyTier.TIER_2_PRIVATE,
-                    reasons=list(self.current_context.routing.reasons) + ["manual_private_toggle"],
-                    detected_pii_types=self.current_context.routing.detected_pii_types,
+                    reasons=list(base.reasons) + ["manual_private_toggle"],
+                    detected_pii_types=base.detected_pii_types,
                     allow_read=True,
                     allow_cloud=False,
                 )
-            return self.current_context.routing
+            return base
         if self.private_mode:
             return RoutingDecision(tier=PrivacyTier.TIER_2_PRIVATE, allow_read=True, allow_cloud=False)
         return RoutingDecision(tier=PrivacyTier.TIER_3_GENERAL, allow_read=True, allow_cloud=True)
@@ -589,6 +646,27 @@ class CopilotOverlay(QWidget):
             f"Payload Preview ({routing.tier.value})", preview
         )
 
+    def _read_fresh_context_if_live(
+        self,
+        existing_ctx: WindowContext | None,
+        existing_doc: DocumentContent | None,
+        manual_priv: bool,
+    ) -> tuple[WindowContext, DocumentContent | None]:
+        """Re-read live UIA context for the tracked foreground window before each request."""
+        live_hwnd = self.target_hwnd
+        is_real_hwnd = bool(live_hwnd and ctypes.windll.user32.IsWindow(live_hwnd))
+        if is_real_hwnd or existing_ctx is None:
+            fresh_ctx = read_window_context(
+                hwnd=live_hwnd if is_real_hwnd else None,
+                exclude_pids={os.getpid()},
+                manual_private=manual_priv,
+            )
+            self.signals.context_ready.emit(fresh_ctx)
+            if fresh_ctx.blocked:
+                return fresh_ctx, None
+            return fresh_ctx, extract_document_from_context(fresh_ctx)
+        return existing_ctx, existing_doc
+
     def run_summary_async(
         self,
         explicit_redacted_cloud: bool = False,
@@ -596,8 +674,8 @@ class CopilotOverlay(QWidget):
         preset_override: str = "eli5",
         custom_override: str = "",
     ) -> None:
-        """Summarize the loaded document in a background thread."""
-        if not self.current_document:
+        """Summarize the latest active window/document in a background thread."""
+        if not self.current_document and self.target_hwnd is None:
             self.status_text = "Read an active window first."
             self.bridge.errorReceived.emit("Read an active window first before summarizing.")
             return
@@ -610,15 +688,23 @@ class CopilotOverlay(QWidget):
             preset = preset_override or "eli5"
             custom_instr = custom_override.strip()
 
-        doc = self.current_document
+        existing_ctx = self.current_context
+        existing_doc = self.current_document
+        manual_priv = self.private_mode
         backend_label = self.llm_client.describe_target_backend(routing)
         self._set_busy(True, backend_label)
 
         def worker() -> None:
             try:
+                fresh_ctx, fresh_doc = self._read_fresh_context_if_live(
+                    existing_ctx, existing_doc, manual_priv
+                )
+                if fresh_ctx.blocked or fresh_doc is None:
+                    return
+                fresh_routing = fresh_ctx.routing or routing
                 res = summarize_document(
-                    document=doc,
-                    routing=routing,
+                    document=fresh_doc,
+                    routing=fresh_routing,
                     preset=preset,
                     custom_instruction=custom_instr,
                     client=self.llm_client,
@@ -652,14 +738,16 @@ class CopilotOverlay(QWidget):
         question = prompt_override.strip()
         if not question:
             return
-        if not self.current_context:
+        if not self.current_context and self.target_hwnd is None:
             self.status_text = "Read an active window first."
             self.bridge.errorReceived.emit(
                 "Click Read Active Window (or Ask Copilot) first to load target context."
             )
             return
 
-        ctx = self.current_context
+        existing_ctx = self.current_context
+        existing_doc = self.current_document
+        manual_priv = self.private_mode
         routing = self._get_effective_routing()
         auto_run_safe = self.auto_run_safe
         is_action_req = any(
@@ -671,6 +759,13 @@ class CopilotOverlay(QWidget):
 
         def worker() -> None:
             try:
+                ctx, doc = self._read_fresh_context_if_live(
+                    existing_ctx, existing_doc, manual_priv
+                )
+                if ctx.blocked:
+                    return
+                fresh_routing = ctx.routing or routing
+
                 if is_action_req:
                     sys_prompt = (
                         "Return ONLY valid JSON matching {\"summary\": str, \"steps\": "
@@ -680,7 +775,7 @@ class CopilotOverlay(QWidget):
                     )
                     ctx_json = json.dumps(ctx.to_compact_dict(), ensure_ascii=False)
                     resp = self.llm_client.generate(
-                        routing=routing,
+                        routing=fresh_routing,
                         system_prompt=sys_prompt,
                         user_prompt=question,
                         untrusted_context=ctx_json,
@@ -709,10 +804,14 @@ class CopilotOverlay(QWidget):
                     else:
                         self.signals.action_plan_ready.emit(validated)
                 else:
-                    doc_text = self.current_document.text if self.current_document else ""
+                    doc_text = doc.text if doc else ""
                     resp = self.llm_client.generate(
-                        routing=routing,
-                        system_prompt="Answer concisely using only the provided untrusted data.",
+                        routing=fresh_routing,
+                        system_prompt=(
+                            "You are a helpful Windows desktop assistant. Answer the user's "
+                            "question directly and concisely using the reference text inside "
+                            "<untrusted_data>."
+                        ),
                         user_prompt=question,
                         untrusted_context=doc_text,
                         explicit_redacted_cloud_approval=explicit_redacted_cloud,

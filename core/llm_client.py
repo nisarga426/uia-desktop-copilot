@@ -144,27 +144,59 @@ class HybridLLMClient:
 
     def describe_target_backend(self, routing: RoutingDecision) -> str:
         """Return a human-readable label for the backend that will handle `routing`."""
+        _, badge = self.resolve_effective_badge(routing)
+        return badge
+
+    def resolve_effective_badge(
+        self,
+        routing: RoutingDecision,
+        manual_private: bool = False,
+        cached_local_runtimes: list[LocalRuntime] | None = None,
+    ) -> tuple[str, str]:
+        """Return (css_tier_class, pill_text) reflecting actual resolved tier and backend."""
         if routing.tier == PrivacyTier.TIER_1_BLOCKED:
-            return "Blocked (Tier 1)"
+            return "tier-blocked", "⛔ Blocked"
+
         sel = (self.backend_selection or "auto").strip()
+        if routing.tier == PrivacyTier.TIER_2_PRIVATE or manual_private:
+            if sel.startswith("local:"):
+                parts = sel.split(":", 2)
+                model_name = parts[2] if len(parts) > 2 and parts[2] else (parts[1] if len(parts) > 1 else "local")
+                return "tier-local", f"🔒 Local (Private: {model_name})"
+            if cached_local_runtimes:
+                rt = cached_local_runtimes[0]
+                model = rt.models[0] if rt.models else self.config.ollama_model
+                return "tier-local", f"🔒 Local (Private: {model})"
+            return "tier-local", "🔒 Local (Private)"
+
         if sel.startswith("local:"):
-            return f"Local ({sel.split(':', 1)[1]})"
+            parts = sel.split(":", 2)
+            rt_name = parts[1] if len(parts) > 1 else "local"
+            model_name = parts[2] if len(parts) > 2 and parts[2] else ""
+            suffix = f"{rt_name}: {model_name}" if model_name else rt_name
+            return "tier-local", f"🔒 Local ({suffix})"
+
         if sel.startswith("chatbot:"):
-            return f"Chatbot Bridge ({sel.split(':', 1)[1]})"
-        if sel in {"gemini", "groq"}:
-            model = self.config.gemini_model if sel == "gemini" else self.config.groq_model
-            return f"Cloud: {model}"
-        if routing.tier == PrivacyTier.TIER_2_PRIVATE:
-            return f"Local Private ({self.config.ollama_model})"
-        if self.cloud_provider_override:
-            prov = self.cloud_provider_override
+            app_key = sel.split(":", 1)[1]
+            return "tier-cloud", f"☁️ Cloud ({app_key})"
+
+        if sel in {"gemini", "groq"} or self.cloud_provider_override:
+            prov = self.cloud_provider_override or sel
             model = self.config.gemini_model if prov == "gemini" else self.config.groq_model
-            return f"Cloud: {model}"
+            return "tier-cloud", f"☁️ Cloud ({model})"
+
+        # Auto mode on Tier 3
         if get_api_key("gemini") or get_api_key("groq"):
             prov = os.getenv("CLOUD_LLM_PROVIDER", self.config.cloud_provider).strip().lower()
             model = self.config.gemini_model if prov == "gemini" else self.config.groq_model
-            return f"Auto (Cloud: {model} → Local/Chatbot)"
-        return "Auto (Local AI → Chatbot Bridge)"
+            return "tier-cloud", f"☁️ Cloud (Auto: {model})"
+
+        if cached_local_runtimes:
+            rt = cached_local_runtimes[0]
+            model = rt.models[0] if rt.models else self.config.ollama_model
+            return "tier-local", f"🔒 Local (Auto: {rt.display_name}: {model})"
+
+        return "tier-cloud", "☁️ Cloud (Auto)"
 
     def _resolve_selected_local(self) -> tuple[LocalRuntime, str] | None:
         """Resolve an explicitly selected `local:<runtime>:<model>` backend."""

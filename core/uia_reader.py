@@ -158,6 +158,49 @@ def _is_password_control(control: auto.Control) -> bool:
         return False
 
 
+_IGNORED_SHELL_CLASSES = frozenset(
+    {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"}
+)
+
+
+def get_foreground_window_metadata(
+    exclude_pids: set[int] | None = None,
+    exclude_hwnds: set[int] | None = None,
+) -> tuple[int, str, str] | None:
+    """Return (hwnd, process_name, window_title) for the active non-excluded window.
+
+    Uses pure Win32 APIs (no UIA tree walk) so lightweight polling never touches
+    or records application contents.
+    """
+    user32 = ctypes.windll.user32
+    fg = int(user32.GetForegroundWindow() or 0)
+    if not fg:
+        return None
+    if exclude_hwnds and fg in exclude_hwnds:
+        return None
+
+    proc_id = ctypes.wintypes.DWORD()
+    user32.GetWindowThreadProcessId(fg, ctypes.byref(proc_id))
+    pid = int(proc_id.value)
+    if exclude_pids and pid in exclude_pids:
+        return None
+
+    cls_buf = ctypes.create_unicode_buffer(128)
+    user32.GetClassNameW(fg, cls_buf, 128)
+    if cls_buf.value in _IGNORED_SHELL_CLASSES:
+        return None
+
+    length = user32.GetWindowTextLengthW(fg)
+    title_buf = ctypes.create_unicode_buffer(max(1, length + 1))
+    user32.GetWindowTextW(fg, title_buf, len(title_buf))
+    title = title_buf.value.strip()
+    if not title or title.lower() == "taskbar":
+        return None
+
+    proc_name = _get_process_name_from_pid(pid)
+    return fg, proc_name, title
+
+
 def _find_target_window(
     hwnd: int | None = None,
     exclude_pids: set[int] | None = None,
@@ -172,7 +215,8 @@ def _find_target_window(
         fg_ctrl = auto.ControlFromHandle(fg)
         if fg_ctrl:
             pid = getattr(fg_ctrl, "ProcessId", 0)
-            if not exclude_pids or pid not in exclude_pids:
+            cls_name = _safe_str(getattr(fg_ctrl, "ClassName", ""))
+            if (not exclude_pids or pid not in exclude_pids) and cls_name not in _IGNORED_SHELL_CLASSES:
                 return fg_ctrl
 
     # Fallback: walk top-level windows if foreground belongs to excluded PID (e.g. our overlay)
@@ -183,7 +227,7 @@ def _find_target_window(
             continue
         cls_name = _safe_str(getattr(child, "ClassName", ""))
         name = _safe_str(getattr(child, "Name", ""))
-        if cls_name in {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"}:
+        if cls_name in _IGNORED_SHELL_CLASSES:
             continue
         if name and name.lower() != "taskbar":
             return child

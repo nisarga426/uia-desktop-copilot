@@ -159,6 +159,7 @@ def test_overlay_autorun_safe_vs_high_risk(
 ) -> None:
     storage = DatabaseStorage(tmp_path / "autorun.db")
     overlay = CopilotOverlay(storage=storage)
+    overlay._fg_timer.stop()
 
     ctx = WindowContext(
         hwnd=999,

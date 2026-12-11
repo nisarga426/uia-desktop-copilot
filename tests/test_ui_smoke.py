@@ -104,9 +104,13 @@ def test_floating_button_and_webengine_drawer_bridge(
     btn.close()
 
     overlay = CopilotOverlay(storage=storage)
+    overlay._fg_timer.stop()
     overlay.show()
     assert overlay.isVisible() is True
-    assert overlay.width() == 420
+    assert overlay.width() == 410
+    if screen is not None:
+        geo = screen.availableGeometry()
+        assert abs((geo.x() + geo.width()) - (overlay.x() + overlay.width()) - 10) <= 2
 
     # Capture CopilotBridge signals
     privacy_events: list[tuple[str, str]] = []
@@ -134,9 +138,31 @@ def test_floating_button_and_webengine_drawer_bridge(
     assert overlay.private_mode is True
     assert privacy_events[-1][0] == "tier-local"
 
-    # Switch backend via bridge
+    # Switch backend via bridge -> updates badge pill accurately
+    overlay.bridge.set_backend("local:ollama:llama3.2")
+    assert privacy_events[-1][0] == "tier-local"
+    assert "llama3.2" in privacy_events[-1][1]
+    overlay.bridge.set_private_mode(False)
     overlay.bridge.set_backend("groq")
     assert overlay.llm_client.cloud_provider_override == "groq"
+    assert privacy_events[-1][0] == "tier-cloud"
+
+    # Live active-window tracking updates Target chip and privacy tier immediately
+    monkeypatch.setattr(
+        "ui.overlay.get_foreground_window_metadata",
+        lambda **_k: (1002, "WhatsApp.exe", "WhatsApp"),
+    )
+    overlay._poll_foreground_window()
+    assert overlay.target_hwnd == 1002
+    assert target_events[-1][1] == "WhatsApp.exe"
+    assert privacy_events[-1][0] == "tier-local"
+
+    # Clear tracked HWND before synthetic context test
+    overlay._tracked_meta = None
+    overlay._tracked_routing = None
+    overlay.target_hwnd = None
+    overlay.bridge.set_private_mode(False)
+    overlay.bridge.set_backend("auto")
 
     # Simulate context ready + payload preview + summary response
     ctx = WindowContext(
@@ -223,6 +249,7 @@ def test_overlay_live_progress_stop_button_and_worker_error_cleanup(
     GLOBAL_KILL_SWITCH.reset()
     storage = DatabaseStorage(tmp_path / "busy.db")
     overlay = CopilotOverlay(storage=storage)
+    overlay._fg_timer.stop()
 
     busy_events: list[tuple[bool, str]] = []
     errors: list[str] = []
